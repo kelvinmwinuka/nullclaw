@@ -513,7 +513,7 @@ fn runChannel(allocator: std.mem.Allocator, sub_args: []const []const u8) !void 
             \\  list                          List configured channels
             \\  start [channel]               Start a channel (default: first available)
             \\  status                        Show channel health/status
-            \\  add <type> <config_json>      Add a channel
+            \\  add <type>                    Add a channel interactively
             \\  remove <name>                 Remove a channel
             \\
         , .{CHANNEL_SUBCOMMANDS}), .{});
@@ -546,18 +546,7 @@ fn runChannel(allocator: std.mem.Allocator, sub_args: []const []const u8) !void 
             std.debug.print("  {s}: configured (use `channel start` to verify)\n", .{meta.label});
         }
     } else if (std.mem.eql(u8, subcmd, "add")) {
-        if (sub_args.len < 2) {
-            std.debug.print("Usage: nullclaw channel add <type>\n", .{});
-            std.debug.print("Types:", .{});
-            for (yc.channel_catalog.known_channels) |meta| {
-                if (meta.id == .cli) continue;
-                std.debug.print(" {s}", .{meta.key});
-            }
-            std.debug.print("\n", .{});
-            std.process.exit(1);
-        }
-        std.debug.print("To add a '{s}' channel, edit your config file:\n  {s}\n", .{ sub_args[1], cfg.config_path });
-        std.debug.print("Add a \"{s}\" object under \"channels\" with the required fields.\n", .{sub_args[1]});
+        try runChannelAdd(allocator, &cfg, sub_args[1..]);
     } else if (std.mem.eql(u8, subcmd, "remove")) {
         if (sub_args.len < 2) {
             std.debug.print("Usage: nullclaw channel remove <name>\n", .{});
@@ -569,6 +558,101 @@ fn runChannel(allocator: std.mem.Allocator, sub_args: []const []const u8) !void 
         std.debug.print("Unknown channel command: {s}\n", .{subcmd});
         std.process.exit(1);
     }
+}
+
+// ── Channel Add (interactive) ────────────────────────────────────
+
+fn runChannelAdd(_: std.mem.Allocator, cfg: *yc.config.Config, args: []const []const u8) !void {
+    // 1. Validate channel type argument
+    if (args.len == 0) {
+        std.debug.print("Usage: nullclaw channel add <type>\nTypes:", .{});
+        for (yc.channel_catalog.known_channels) |meta| {
+            if (meta.id == .cli) continue;
+            std.debug.print(" {s}", .{meta.key});
+        }
+        std.debug.print("\n", .{});
+        return;
+    }
+
+    const meta = yc.channel_catalog.findByKey(args[0]) orelse {
+        std.debug.print("Unknown channel type: '{s}'\nValid types:", .{args[0]});
+        for (yc.channel_catalog.known_channels) |m| {
+            if (m.id == .cli) continue;
+            std.debug.print(" {s}", .{m.key});
+        }
+        std.debug.print("\n", .{});
+        return;
+    };
+
+    if (meta.id == .cli) {
+        std.debug.print("CLI channel is always enabled and cannot be added interactively.\n", .{});
+        return;
+    }
+
+    // 2. Set up interactive I/O
+    var stdout_buf: [4096]u8 = undefined;
+    var bw = std.fs.File.stdout().writer(&stdout_buf);
+    const out = &bw.interface;
+    var input_buf: [512]u8 = undefined;
+    yc.onboard.resetStdinLineReader();
+
+    // 3. Run channel-specific interactive configurator
+    const configured = try yc.onboard.configureSingleChannel(cfg, out, &input_buf, "", meta);
+    if (!configured) {
+        try out.writeAll("Channel setup skipped.\n");
+        try out.flush();
+        return;
+    }
+
+    // 4. Agent binding prompt (only if agents are configured)
+    if (cfg.agents.len > 0) {
+        try out.writeAll("\nBind this channel to an agent?\n");
+        for (cfg.agents, 0..) |a, idx| {
+            try out.print("  [{d}] {s} ({s} / {s})\n", .{
+                idx + 1,
+                a.name,
+                a.provider,
+                if (a.model.len > 0) a.model else "(default model)",
+            });
+        }
+        try out.writeAll("Select agent (Enter to skip): ");
+
+        const choice = yc.onboard.promptChoice(out, &input_buf, cfg.agents.len, cfg.agents.len);
+        if (choice) |idx| {
+            if (idx < cfg.agents.len) {
+                const agent_name = cfg.agents[idx].name;
+
+                // Determine account_id for the binding
+                const account_id: ?[]const u8 = switch (meta.id) {
+                    .webhook, .nostr => null,
+                    else => try cfg.allocator.dupe(u8, "default"),
+                };
+
+                const binding = yc.agent_routing.AgentBinding{
+                    .agent_id = try cfg.allocator.dupe(u8, agent_name),
+                    .match = .{
+                        .channel = try cfg.allocator.dupe(u8, meta.key),
+                        .account_id = account_id,
+                    },
+                };
+
+                var bindings_list = std.ArrayListUnmanaged(yc.agent_routing.AgentBinding).empty;
+                try bindings_list.ensureTotalCapacity(cfg.allocator, cfg.agent_bindings.len + 1);
+                for (cfg.agent_bindings) |b| {
+                    try bindings_list.append(cfg.allocator, b);
+                }
+                try bindings_list.append(cfg.allocator, binding);
+                cfg.agent_bindings = try bindings_list.toOwnedSlice(cfg.allocator);
+
+                try out.print("-> Bound to agent '{s}'\n", .{agent_name});
+            }
+        }
+    }
+
+    // 5. Save config
+    try cfg.save();
+    try out.writeAll("Channel configuration saved.\n");
+    try out.flush();
 }
 
 // ── Skills ───────────────────────────────────────────────────────
