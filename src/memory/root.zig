@@ -22,6 +22,7 @@ pub const lucid = if (build_options.enable_memory_lucid) @import("engines/lucid.
     pub const LucidMemory = struct {};
 };
 pub const postgres = if (build_options.enable_postgres) @import("engines/postgres.zig") else struct {};
+pub const composite = @import("engines/composite.zig");
 pub const redis = @import("engines/redis.zig");
 pub const lancedb = if (build_options.enable_memory_lancedb) @import("engines/lancedb.zig") else struct {
     pub const LanceDbMemory = struct {};
@@ -72,6 +73,7 @@ pub const PostgresMemory = if (build_options.enable_postgres) postgres.PostgresM
 pub const RedisMemory = redis.RedisMemory;
 pub const LanceDbMemory = lancedb.LanceDbMemory;
 pub const ApiMemory = api.ApiMemory;
+pub const CompositeMemory = composite.CompositeMemory;
 pub const ResponseCache = cache.ResponseCache;
 pub const Chunk = chunker.Chunk;
 pub const chunkMarkdown = chunker.chunkMarkdown;
@@ -732,7 +734,7 @@ pub fn initRuntime(
         return null;
     };
 
-    const instance = desc.create(allocator, cfg) catch |err| {
+    var instance = desc.create(allocator, cfg) catch |err| {
         log.warn("memory backend '{s}' init failed: {}", .{ config.backend, err });
         if (std.mem.eql(u8, config.backend, "sqlite") and err == error.MigrationFailed) {
             const db_path = if (cfg.db_path) |p| std.mem.span(p) else "(unknown path)";
@@ -744,6 +746,51 @@ pub fn initRuntime(
         if (cfg.db_path) |p| allocator.free(std.mem.span(p));
         return null;
     };
+
+    // ── Composite memory: per-agent private + shared pool ──
+    // When shared_memory_path is configured, wrap the primary memory in a
+    // CompositeMemory that queries both the private (per-agent) and shared
+    // (global pool) backends. store() writes to private only; recall/list
+    // merge results from both; get() checks private first then shared.
+    var composite_inst: ?*composite.CompositeMemory = null;
+    if (config.shared_memory_path) |shared_path| shared_blk: {
+        if (shared_path.len == 0) break :shared_blk;
+
+        // Ensure the shared directory exists
+        if (std.fs.path.dirname(shared_path)) |dir| {
+            std.fs.cwd().makePath(dir) catch {};
+        }
+
+        // Create the shared backend using the same backend type as primary
+        const shared_desc = registry.findBackend(config.backend) orelse break :shared_blk;
+        const shared_db_path: ?[*:0]const u8 = if (shared_desc.needs_db_path)
+            allocator.dupeZ(u8, shared_path) catch break :shared_blk
+        else
+            null;
+
+        const shared_dir = std.fs.path.dirname(shared_path) orelse ".";
+        const shared_cfg = registry.BackendConfig{
+            .db_path = shared_db_path,
+            .workspace_dir = shared_dir,
+        };
+
+        const shared_instance = shared_desc.create(allocator, shared_cfg) catch |err| {
+            log.warn("shared memory pool init failed for path '{s}': {}", .{ shared_path, err });
+            if (shared_db_path) |p| allocator.free(std.mem.span(p));
+            break :shared_blk;
+        };
+        // Note: shared_db_path is now owned by the shared backend (freed on its deinit)
+
+        const comp = allocator.create(composite.CompositeMemory) catch {
+            shared_instance.memory.deinit();
+            break :shared_blk;
+        };
+        comp.* = composite.CompositeMemory.init(allocator, instance.memory, shared_instance.memory, true, true);
+        comp.owns_self = true;
+        composite_inst = comp;
+        instance.memory = comp.memory();
+        log.info("composite memory enabled: private + shared pool at '{s}'", .{shared_path});
+    }
 
     // ── Lifecycle: snapshot hydrate (before hygiene) ──
     if (config.lifecycle.auto_hydrate) {
@@ -1971,6 +2018,7 @@ test {
     _ = redis;
     _ = lancedb;
     _ = registry;
+    _ = composite;
     _ = @import("engines/contract_test.zig");
 
     // retrieval/ (Layer B)

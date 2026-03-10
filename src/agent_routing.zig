@@ -65,6 +65,7 @@ pub const ResolvedRoute = struct {
     session_key: []const u8,
     main_session_key: []const u8,
     matched_by: MatchedBy,
+    workspace_dir: ?[]const u8 = null,
 };
 
 pub const RouteInput = struct {
@@ -311,7 +312,7 @@ pub fn resolveRoute(
     if (input.peer) |ip| {
         for (candidates.items) |b| {
             if (b.match.peer != null and allConstraintsMatch(b, input, ip)) {
-                return buildRoute(allocator, b.agent_id, input, .peer);
+                return buildRouteWithWorkspace(allocator, b.agent_id, input, .peer, agents);
             }
         }
     }
@@ -321,7 +322,7 @@ pub fn resolveRoute(
         if (pp.id.len > 0) {
             for (candidates.items) |b| {
                 if (b.match.peer != null and allConstraintsMatch(b, input, pp)) {
-                    return buildRoute(allocator, b.agent_id, input, .parent_peer);
+                    return buildRouteWithWorkspace(allocator, b.agent_id, input, .parent_peer, agents);
                 }
             }
         }
@@ -333,7 +334,7 @@ pub fn resolveRoute(
             if (b.match.guild_id != null and b.match.roles.len > 0 and
                 allConstraintsMatch(b, input, input.peer))
             {
-                return buildRoute(allocator, b.agent_id, input, .guild_roles);
+                return buildRouteWithWorkspace(allocator, b.agent_id, input, .guild_roles, agents);
             }
         }
     }
@@ -344,7 +345,7 @@ pub fn resolveRoute(
             if (b.match.guild_id != null and b.match.roles.len == 0 and
                 allConstraintsMatch(b, input, input.peer))
             {
-                return buildRoute(allocator, b.agent_id, input, .guild);
+                return buildRouteWithWorkspace(allocator, b.agent_id, input, .guild, agents);
             }
         }
     }
@@ -353,7 +354,7 @@ pub fn resolveRoute(
     if (input.team_id != null) {
         for (candidates.items) |b| {
             if (b.match.team_id != null and allConstraintsMatch(b, input, input.peer)) {
-                return buildRoute(allocator, b.agent_id, input, .team);
+                return buildRouteWithWorkspace(allocator, b.agent_id, input, .team, agents);
             }
         }
     }
@@ -361,20 +362,20 @@ pub fn resolveRoute(
     // Tier 6: account only (channel + account_id, no peer/guild/team/roles)
     for (candidates.items) |b| {
         if (b.match.account_id != null and isAccountOnly(b)) {
-            return buildRoute(allocator, b.agent_id, input, .account);
+            return buildRouteWithWorkspace(allocator, b.agent_id, input, .account, agents);
         }
     }
 
     // Tier 7: channel only (no account_id/peer/guild/team/roles)
     for (candidates.items) |b| {
         if (isChannelOnly(b)) {
-            return buildRoute(allocator, b.agent_id, input, .channel_only);
+            return buildRouteWithWorkspace(allocator, b.agent_id, input, .channel_only, agents);
         }
     }
 
     // No match — use default agent.
     const default_id = findDefaultAgent(agents);
-    return buildRoute(allocator, default_id, input, .default);
+    return buildRouteWithWorkspace(allocator, default_id, input, .default, agents);
 }
 
 /// Resolve a route and build session keys using configured session scope settings.
@@ -420,6 +421,24 @@ fn buildRoute(
         .main_session_key = main_key,
         .matched_by = matched_by,
     };
+}
+
+/// Like buildRoute, but also looks up workspace_dir from named agent configs.
+fn buildRouteWithWorkspace(
+    allocator: std.mem.Allocator,
+    agent_id: []const u8,
+    input: RouteInput,
+    matched_by: MatchedBy,
+    agents: []const NamedAgentConfig,
+) !ResolvedRoute {
+    var route = try buildRoute(allocator, agent_id, input, matched_by);
+    for (agents) |agent_cfg| {
+        if (std.mem.eql(u8, agent_cfg.name, agent_id)) {
+            route.workspace_dir = agent_cfg.workspace_dir;
+            break;
+        }
+    }
+    return route;
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -1452,4 +1471,69 @@ test "resolveLinkedPeerId — multiple links, first match wins" {
 
 test "resolveLinkedPeerId — empty links returns original" {
     try std.testing.expectEqualStrings("user42", resolveLinkedPeerId("user42", &.{}));
+}
+
+// ── workspace_dir resolution ────────────────────────────────────────────
+
+test "resolveRoute — workspace_dir populated from matching agent config" {
+    const allocator = std.testing.allocator;
+    const agents = [_]NamedAgentConfig{.{
+        .name = "helper",
+        .provider = "openai",
+        .model = "gpt-4",
+        .workspace_dir = "/home/user/.nullclaw/agents/helper",
+    }};
+    const route = try resolveRoute(allocator, .{
+        .channel = "telegram",
+        .account_id = "default",
+    }, &.{}, &agents);
+    defer allocator.free(route.session_key);
+    defer allocator.free(route.main_session_key);
+
+    try std.testing.expectEqualStrings("helper", route.agent_id);
+    try std.testing.expect(route.workspace_dir != null);
+    try std.testing.expectEqualStrings("/home/user/.nullclaw/agents/helper", route.workspace_dir.?);
+}
+
+test "resolveRoute — workspace_dir null when agent has no workspace override" {
+    const allocator = std.testing.allocator;
+    const agents = [_]NamedAgentConfig{.{
+        .name = "helper",
+        .provider = "openai",
+        .model = "gpt-4",
+    }};
+    const route = try resolveRoute(allocator, .{
+        .channel = "telegram",
+        .account_id = "default",
+    }, &.{}, &agents);
+    defer allocator.free(route.session_key);
+    defer allocator.free(route.main_session_key);
+
+    try std.testing.expectEqualStrings("helper", route.agent_id);
+    try std.testing.expect(route.workspace_dir == null);
+}
+
+test "resolveRoute — workspace_dir populated for binding match" {
+    const allocator = std.testing.allocator;
+    const agents = [_]NamedAgentConfig{.{
+        .name = "support-bot",
+        .provider = "anthropic",
+        .model = "claude",
+        .workspace_dir = "/tmp/support",
+    }};
+    const bindings = [_]AgentBinding{.{
+        .agent_id = "support-bot",
+        .match = .{ .channel = "telegram" },
+    }};
+    const route = try resolveRoute(allocator, .{
+        .channel = "telegram",
+        .account_id = "default",
+    }, &bindings, &agents);
+    defer allocator.free(route.session_key);
+    defer allocator.free(route.main_session_key);
+
+    try std.testing.expectEqualStrings("support-bot", route.agent_id);
+    try std.testing.expectEqual(MatchedBy.channel_only, route.matched_by);
+    try std.testing.expect(route.workspace_dir != null);
+    try std.testing.expectEqualStrings("/tmp/support", route.workspace_dir.?);
 }

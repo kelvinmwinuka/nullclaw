@@ -86,6 +86,7 @@ fn maybePrintLastProviderApiError(
 }
 
 const ParsedAgentArgs = struct {
+    agent_name: ?[]const u8 = null,
     message_arg: ?[]const u8 = null,
     session_id: ?[]const u8 = null,
     provider_override: ?[]const u8 = null,
@@ -128,6 +129,11 @@ fn parseAgentArgs(args: []const []const u8) AgentArgParseResult {
             parsed.temperature_override = temp;
         } else if (std.mem.eql(u8, arg, "--verbose") or std.mem.eql(u8, arg, "-v")) {
             parsed.verbose = true;
+        } else if (arg.len > 0 and arg[0] != '-') {
+            // First positional argument is agent name
+            if (parsed.agent_name == null) {
+                parsed.agent_name = arg;
+            }
         }
     }
     return .{ .ok = parsed };
@@ -153,6 +159,46 @@ pub fn run(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
             return;
         },
     };
+    // Apply named agent config (if `nullclaw agent <name>` was used)
+    if (parsed_args.agent_name) |agent_name| {
+        var found = false;
+        for (cfg.agents) |a| {
+            if (std.mem.eql(u8, a.name, agent_name)) {
+                cfg.default_provider = a.provider;
+                cfg.default_model = a.model;
+                if (a.api_key) |key| {
+                    // Store in providers section so runtime bundle picks it up
+                    const config_mod = @import("../config.zig");
+                    const entries = try cfg.allocator.alloc(config_mod.ProviderEntry, 1);
+                    entries[0] = .{
+                        .name = a.provider,
+                        .api_key = key,
+                    };
+                    cfg.providers = entries;
+                }
+                if (a.temperature) |temp| {
+                    cfg.default_temperature = temp;
+                    cfg.temperature = temp;
+                }
+                if (a.system_prompt) |_| {
+                    // Named agents use system_prompt through delegate tool;
+                    // CLI agent builds prompt from workspace files (IDENTITY.md, SOUL.md).
+                    // Since workspace_dir is overridden, the correct identity is loaded.
+                }
+                if (a.workspace_dir) |wd| {
+                    cfg.workspace_dir = wd;
+                    cfg.workspace_dir_override = wd;
+                }
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            log.err("Agent '{s}' not found. Use `nullclaw agents list` to see configured agents.", .{agent_name});
+            return;
+        }
+    }
+    // CLI flag overrides (take precedence over named agent config)
     if (parsed_args.provider_override) |provider| {
         cfg.default_provider = provider;
     }

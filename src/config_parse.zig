@@ -496,6 +496,9 @@ pub fn parseJson(self: *Config, content: []const u8) !void {
                             if (item.object.get("max_depth")) |md| {
                                 if (md == .integer) agent_cfg.max_depth = @intCast(md.integer);
                             }
+                            if (item.object.get("workspace_dir")) |wd| {
+                                if (wd == .string) agent_cfg.workspace_dir = try self.allocator.dupe(u8, wd.string);
+                            }
                             try list.append(self.allocator, agent_cfg);
                         }
                     }
@@ -929,6 +932,9 @@ pub fn parseJson(self: *Config, content: []const u8) !void {
             }
             if (mem.object.get("citations")) |v| {
                 if (v == .string) self.memory.citations = try self.allocator.dupe(u8, v.string);
+            }
+            if (mem.object.get("shared_memory_path")) |v| {
+                if (v == .string) self.memory.shared_memory_path = try self.allocator.dupe(u8, v.string);
             }
 
             // search

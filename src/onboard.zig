@@ -809,13 +809,13 @@ const StdinLineReader = struct {
 
 var stdin_line_reader = StdinLineReader{};
 
-fn resetStdinLineReader() void {
+pub fn resetStdinLineReader() void {
     stdin_line_reader.reset();
 }
 
 /// Read a line from stdin, trimming trailing newline/carriage return.
 /// Returns null on EOF (Ctrl+D).
-fn readLine(buf: []u8) ?[]const u8 {
+pub fn readLine(buf: []u8) ?[]const u8 {
     const stdin = std.fs.File.stdin();
     while (true) {
         if (stdin_line_reader.popLine(buf)) |line| return line;
@@ -837,7 +837,7 @@ fn readLine(buf: []u8) ?[]const u8 {
 
 /// Prompt user with a message, read a line. Returns default_val if input is empty.
 /// Returns null on EOF.
-fn prompt(out: *std.Io.Writer, buf: []u8, message: []const u8, default_val: []const u8) ?[]const u8 {
+pub fn prompt(out: *std.Io.Writer, buf: []u8, message: []const u8, default_val: []const u8) ?[]const u8 {
     out.writeAll(message) catch return null;
     out.flush() catch return null;
     const line = readLine(buf) orelse return null;
@@ -847,7 +847,7 @@ fn prompt(out: *std.Io.Writer, buf: []u8, message: []const u8, default_val: []co
 
 /// Prompt for a numbered choice (1-based). Returns 0-based index, or default_idx on empty input.
 /// Returns null on EOF.
-fn promptChoice(out: *std.Io.Writer, buf: []u8, max: usize, default_idx: usize) ?usize {
+pub fn promptChoice(out: *std.Io.Writer, buf: []u8, max: usize, default_idx: usize) ?usize {
     out.flush() catch return null;
     const line = readLine(buf) orelse return null;
     if (line.len == 0) return default_idx;
@@ -1019,7 +1019,7 @@ fn configureSingleChannel(
     };
 }
 
-fn parseTelegramAllowFrom(allocator: std.mem.Allocator, raw: []const u8) ![]const []const u8 {
+pub fn parseTelegramAllowFrom(allocator: std.mem.Allocator, raw: []const u8) ![]const []const u8 {
     var allow: std.ArrayListUnmanaged([]const u8) = .empty;
     errdefer {
         for (allow.items) |entry| allocator.free(entry);
@@ -1054,7 +1054,7 @@ fn parseTelegramAllowFrom(allocator: std.mem.Allocator, raw: []const u8) ![]cons
     return allow.toOwnedSlice(allocator);
 }
 
-fn configureTelegramChannel(cfg: *Config, out: *std.Io.Writer, input_buf: []u8, prefix: []const u8) !bool {
+pub fn configureTelegramChannel(cfg: *Config, out: *std.Io.Writer, input_buf: []u8, prefix: []const u8) !bool {
     var token_buf: [512]u8 = undefined;
     try out.print("{s}  Telegram bot token (required, Enter to skip): ", .{prefix});
     const token = prompt(out, &token_buf, "", "") orelse return false;
@@ -1435,7 +1435,7 @@ pub fn runWizard(allocator: std.mem.Allocator) !void {
     defer cfg.deinit();
 
     // ── Step 1: Provider selection ──
-    try out.writeAll("  Step 1/8: Select a provider\n");
+    try out.writeAll("  Step 1/9: Select a provider\n");
     for (known_providers, 0..) |p, i| {
         try out.print("    [{d}] {s}\n", .{ i + 1, p.label });
     }
@@ -1484,7 +1484,7 @@ pub fn runWizard(allocator: std.mem.Allocator) !void {
 
     // ── Step 2: API key ──
     const env_hint = if (provider_idx < known_providers.len) known_providers[provider_idx].env_var else "API_KEY";
-    try out.print("  Step 2/8: Enter API key (or press Enter to use env var {s}): ", .{env_hint});
+    try out.print("  Step 2/9: Enter API key (or press Enter to use env var {s}): ", .{env_hint});
     const api_key_input = prompt(out, &input_buf, "", "") orelse {
         try out.writeAll("\n  Aborted.\n");
         try out.flush();
@@ -1514,7 +1514,7 @@ pub fn runWizard(allocator: std.mem.Allocator) !void {
     else
         "gpt-5.2";
 
-    try out.writeAll("  Step 3/8: Select a model\n");
+    try out.writeAll("  Step 3/9: Select a model\n");
     try out.writeAll("  Fetching available models...\n");
     try out.flush();
 
@@ -1603,7 +1603,7 @@ pub fn runWizard(allocator: std.mem.Allocator) !void {
     // ── Step 4: Memory backend ──
     const backends = try selectableBackendsForWizard(allocator);
     defer allocator.free(backends);
-    try out.writeAll("  Step 4/8: Memory backend\n");
+    try out.writeAll("  Step 4/9: Memory backend\n");
     for (backends, 0..) |b, i| {
         try out.print("    [{d}] {s}\n", .{ i + 1, b.label });
     }
@@ -1619,7 +1619,7 @@ pub fn runWizard(allocator: std.mem.Allocator) !void {
     try out.print("  -> {s}\n\n", .{backends[mem_idx].label});
 
     // ── Step 5: Tunnel ──
-    try out.writeAll("  Step 5/8: Tunnel\n");
+    try out.writeAll("  Step 5/9: Tunnel\n");
     try out.writeAll("    [1] none\n    [2] cloudflare\n    [3] ngrok\n    [4] tailscale\n");
     try out.writeAll("  Choice [1]: ");
     const tunnel_idx = promptChoice(out, &input_buf, tunnel_options.len, 0) orelse {
@@ -1631,7 +1631,7 @@ pub fn runWizard(allocator: std.mem.Allocator) !void {
     try out.print("  -> {s}\n\n", .{tunnel_options[tunnel_idx]});
 
     // ── Step 6: Autonomy level ──
-    try out.writeAll("  Step 6/8: Autonomy level\n");
+    try out.writeAll("  Step 6/9: Autonomy level\n");
     try out.writeAll("    [1] supervised\n    [2] autonomous\n    [3] fully_autonomous\n");
     try out.writeAll("  Choice [1]: ");
     const autonomy_idx = promptChoice(out, &input_buf, autonomy_options.len, 0) orelse {
@@ -1666,7 +1666,7 @@ pub fn runWizard(allocator: std.mem.Allocator) !void {
     try out.print("  -> {s}\n\n", .{autonomy_options[autonomy_idx]});
 
     // ── Step 7: Channels ──
-    try out.writeAll("  Step 7/8: Configure channels now? [Y/n]: ");
+    try out.writeAll("  Step 7/9: Configure channels now? [Y/n]: ");
     const chan_input = prompt(out, &input_buf, "", "y") orelse {
         try out.writeAll("\n  Aborted.\n");
         try out.flush();
@@ -1681,7 +1681,7 @@ pub fn runWizard(allocator: std.mem.Allocator) !void {
 
     // ── Step 8: Workspace path ──
     const default_workspace = try getDefaultWorkspace(allocator);
-    try out.print("  Step 8/8: Workspace path [{s}]: ", .{default_workspace});
+    try out.print("  Step 8/9: Workspace path [{s}]: ", .{default_workspace});
     const ws_input = prompt(out, &input_buf, "", default_workspace) orelse {
         try out.writeAll("\n  Aborted.\n");
         try out.flush();
@@ -1692,6 +1692,24 @@ pub fn runWizard(allocator: std.mem.Allocator) !void {
         cfg.workspace_dir_override = cfg.workspace_dir;
     }
     try out.print("  -> {s}\n\n", .{cfg.workspace_dir});
+
+    // ── Step 9: Identity (name + vibe) ──
+    try out.writeAll("  Step 9/9: Agent identity\n");
+    try out.writeAll("  Agent name [nullclaw]: ");
+    var agent_name_buf: [256]u8 = undefined;
+    const agent_name = prompt(out, &agent_name_buf, "", "nullclaw") orelse {
+        try out.writeAll("\n  Aborted.\n");
+        try out.flush();
+        return;
+    };
+    try out.writeAll("  Vibe (e.g. sharp, warm, chaotic, calm) [warm and clear]: ");
+    var vibe_buf: [256]u8 = undefined;
+    const agent_vibe = prompt(out, &vibe_buf, "", "warm and clear") orelse {
+        try out.writeAll("\n  Aborted.\n");
+        try out.flush();
+        return;
+    };
+    try out.print("  -> {s} ({s})\n\n", .{ agent_name, agent_vibe });
 
     // ── Apply ──
     // Ensure parent config directory and workspace directory exist
@@ -1706,8 +1724,19 @@ pub fn runWizard(allocator: std.mem.Allocator) !void {
         else => return err,
     };
 
-    // Scaffold workspace files
+    // Scaffold workspace files (with identity pre-filled)
     try scaffoldWorkspace(allocator, cfg.workspace_dir, &ProjectContext{}, null);
+
+    // Write personalized IDENTITY.md over the template
+    const identity_content = try identityTemplateWithValues(allocator, agent_name, agent_vibe);
+    defer allocator.free(identity_content);
+    {
+        const identity_path = try std.fs.path.join(allocator, &.{ cfg.workspace_dir, "IDENTITY.md" });
+        defer allocator.free(identity_path);
+        const file = try std.fs.createFileAbsolute(identity_path, .{});
+        defer file.close();
+        try file.writeAll(identity_content);
+    }
 
     // Save config
     try cfg.save();
@@ -2372,9 +2401,35 @@ fn toolsTemplate() []const u8 {
     return WORKSPACE_TOOLS_TEMPLATE;
 }
 
-fn identityTemplate(allocator: std.mem.Allocator, ctx: *const ProjectContext) ![]const u8 {
+pub fn identityTemplate(allocator: std.mem.Allocator, ctx: *const ProjectContext) ![]const u8 {
     _ = ctx;
     return allocator.dupe(u8, WORKSPACE_IDENTITY_TEMPLATE);
+}
+
+/// Generate an identity template with name and vibe pre-filled.
+/// Used by `agents add` to write a personalized IDENTITY.md.
+pub fn identityTemplateWithValues(allocator: std.mem.Allocator, name: []const u8, vibe: []const u8) ![]const u8 {
+    // Replace placeholder lines with actual values
+    var result = std.ArrayListUnmanaged(u8).empty;
+    errdefer result.deinit(allocator);
+
+    var lines = std.mem.splitScalar(u8, WORKSPACE_IDENTITY_TEMPLATE, '\n');
+    var first = true;
+    while (lines.next()) |line| {
+        if (!first) try result.append(allocator, '\n');
+        first = false;
+
+        if (std.mem.startsWith(u8, line, "- **Name:**")) {
+            try result.appendSlice(allocator, "- **Name:** ");
+            try result.appendSlice(allocator, name);
+        } else if (std.mem.startsWith(u8, line, "- **Vibe:**")) {
+            try result.appendSlice(allocator, "- **Vibe:** ");
+            try result.appendSlice(allocator, vibe);
+        } else {
+            try result.appendSlice(allocator, line);
+        }
+    }
+    return result.toOwnedSlice(allocator);
 }
 
 fn userTemplate(allocator: std.mem.Allocator, ctx: *const ProjectContext) ![]const u8 {
