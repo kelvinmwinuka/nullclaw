@@ -107,7 +107,7 @@ pub const MattermostChannel = struct {
     }
 
     pub fn initFromConfig(allocator: std.mem.Allocator, cfg: config_types.MattermostConfig) MattermostChannel {
-        var ch = init(allocator, cfg.bot_token, cfg.base_url);
+        var ch = init(allocator, config_types.expandEnvValue(allocator, cfg.bot_token), cfg.base_url);
         ch.account_id = cfg.account_id;
         ch.allow_from = cfg.allow_from;
         ch.group_allow_from = cfg.group_allow_from;

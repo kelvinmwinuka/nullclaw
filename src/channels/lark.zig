@@ -65,8 +65,8 @@ pub const LarkChannel = struct {
         var ch = init(
             allocator,
             cfg.app_id,
-            cfg.app_secret,
-            cfg.verification_token orelse "",
+            config_types.expandEnvValue(allocator, cfg.app_secret),
+            if (cfg.verification_token) |vt| config_types.expandEnvValue(allocator, vt) else "",
             cfg.port orelse 9000,
             cfg.allow_from,
         );

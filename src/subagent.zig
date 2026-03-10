@@ -361,7 +361,7 @@ fn subagentThreadFn(ctx: *ThreadContext) void {
 
         default_provider = agent_cfg.provider;
         default_model = agent_cfg.model;
-        api_key = agent_cfg.api_key orelse ctx.manager.api_key;
+        api_key = config_types.expandOptEnvValue(ctx.manager.allocator, agent_cfg.api_key) orelse ctx.manager.api_key;
         if (agent_cfg.system_prompt) |sp| system_prompt = sp;
         if (agent_cfg.temperature) |t| temperature = t;
     }

@@ -694,29 +694,43 @@ pub fn runQuickSetup(allocator: std.mem.Allocator, api_key: ?[]const u8, provide
         cfg.default_model = defaultModelForProvider(cfg.default_provider);
     }
 
-    // Ensure parent config directory and workspace directory exist
-    if (std.fs.path.dirname(cfg.workspace_dir)) |parent| {
-        std.fs.makeDirAbsolute(parent) catch |err| switch (err) {
-            error.PathAlreadyExists => {},
-            else => return err,
-        };
-    }
-    std.fs.makeDirAbsolute(cfg.workspace_dir) catch |err| switch (err) {
+    // Derive per-agent workspace path (~/.nullclaw/agents/nullclaw).
+    // Quick setup always uses "nullclaw" as the default agent name.
+    const quick_agent_name = "nullclaw";
+    const home = try platform.getHomeDir(allocator);
+    defer allocator.free(home);
+    const agents_dir = try std.fs.path.join(allocator, &.{ home, ".nullclaw", "agents" });
+    defer allocator.free(agents_dir);
+    const agent_workspace = try std.fs.path.join(allocator, &.{ agents_dir, quick_agent_name });
+    defer allocator.free(agent_workspace);
+
+    // Ensure directories exist (~/.nullclaw, then ~/.nullclaw/agents, then ~/.nullclaw/agents/nullclaw)
+    const nullclaw_dir = try std.fs.path.join(allocator, &.{ home, ".nullclaw" });
+    defer allocator.free(nullclaw_dir);
+    std.fs.makeDirAbsolute(nullclaw_dir) catch |err| switch (err) {
+        error.PathAlreadyExists => {},
+        else => return err,
+    };
+    std.fs.makeDirAbsolute(agents_dir) catch |err| switch (err) {
+        error.PathAlreadyExists => {},
+        else => return err,
+    };
+    std.fs.makeDirAbsolute(agent_workspace) catch |err| switch (err) {
         error.PathAlreadyExists => {},
         else => return err,
     };
 
-    // Scaffold workspace files
-    try scaffoldWorkspace(allocator, cfg.workspace_dir, &ProjectContext{}, null);
+    // Scaffold workspace files into the per-agent workspace
+    try scaffoldWorkspace(allocator, agent_workspace, &ProjectContext{}, null);
 
     // Register as default agent in agents.list (no bindings — quick setup has no channels)
-    try createDefaultAgentEntry(&cfg, "nullclaw");
+    try createDefaultAgentEntry(&cfg, quick_agent_name);
 
     // Save config so subsequent commands can find it
     try cfg.save();
 
     // Print summary
-    try stdout.print("  [OK] Workspace:  {s}\n", .{cfg.workspace_dir});
+    try stdout.print("  [OK] Workspace:  {s}\n", .{agent_workspace});
     try stdout.print("  [OK] Provider:   {s}\n", .{cfg.default_provider});
     if (cfg.default_model) |m| {
         try stdout.print("  [OK] Model:      {s}\n", .{m});
@@ -921,12 +935,18 @@ fn createDefaultAgentEntry(cfg: *Config, agent_name: []const u8) !void {
         api_key = try cfg.allocator.dupe(u8, cfg.providers[0].api_key.?);
     }
 
+    // Build per-agent workspace path (~/.nullclaw/agents/{name}), consistent
+    // with `agents add` in agents_cmd.zig. Avoids sharing the global workspace
+    // which would cause identity files (IDENTITY.md, SOUL.md) to collide.
+    const home = try platform.getHomeDir(cfg.allocator);
+    const agent_workspace = try std.fs.path.join(cfg.allocator, &.{ home, ".nullclaw", "agents", agent_name });
+
     const new_agent = config_types.NamedAgentConfig{
         .name = try cfg.allocator.dupe(u8, agent_name),
         .provider = try cfg.allocator.dupe(u8, cfg.default_provider),
         .model = if (cfg.default_model) |m| try cfg.allocator.dupe(u8, m) else try cfg.allocator.dupe(u8, ""),
         .api_key = api_key,
-        .workspace_dir = try cfg.allocator.dupe(u8, cfg.workspace_dir),
+        .workspace_dir = agent_workspace,
     };
 
     var agents_list = std.ArrayListUnmanaged(config_types.NamedAgentConfig).empty;
@@ -1103,7 +1123,7 @@ fn configureChannelsInteractive(
     var changed = false;
     for (selected.items) |idx| {
         const meta = options.items[idx];
-        const configured = try configureSingleChannel(cfg, out, input_buf, prefix, meta);
+        const configured = try configureSingleChannel(cfg, out, input_buf, prefix, meta, "default");
         changed = changed or configured;
     }
     return changed;
@@ -1115,14 +1135,15 @@ pub fn configureSingleChannel(
     input_buf: []u8,
     prefix: []const u8,
     meta: channel_catalog.ChannelMeta,
+    account_id: []const u8,
 ) !bool {
     return switch (meta.id) {
-        .telegram => configureTelegramChannel(cfg, out, input_buf, prefix),
-        .discord => configureDiscordChannel(cfg, out, input_buf, prefix),
-        .slack => configureSlackChannel(cfg, out, input_buf, prefix),
-        .matrix => configureMatrixChannel(cfg, out, input_buf, prefix),
-        .mattermost => configureMattermostChannel(cfg, out, input_buf, prefix),
-        .signal => configureSignalChannel(cfg, out, input_buf, prefix),
+        .telegram => configureTelegramChannel(cfg, out, input_buf, prefix, account_id),
+        .discord => configureDiscordChannel(cfg, out, input_buf, prefix, account_id),
+        .slack => configureSlackChannel(cfg, out, input_buf, prefix, account_id),
+        .matrix => configureMatrixChannel(cfg, out, input_buf, prefix, account_id),
+        .mattermost => configureMattermostChannel(cfg, out, input_buf, prefix, account_id),
+        .signal => configureSignalChannel(cfg, out, input_buf, prefix, account_id),
         .webhook => configureWebhookChannel(cfg, out, input_buf, prefix),
         .nostr => configureNostrChannel(cfg, out, input_buf, prefix),
         else => blk: {
@@ -1167,9 +1188,9 @@ pub fn parseTelegramAllowFrom(allocator: std.mem.Allocator, raw: []const u8) ![]
     return allow.toOwnedSlice(allocator);
 }
 
-pub fn configureTelegramChannel(cfg: *Config, out: *std.Io.Writer, input_buf: []u8, prefix: []const u8) !bool {
+pub fn configureTelegramChannel(cfg: *Config, out: *std.Io.Writer, input_buf: []u8, prefix: []const u8, account_id: []const u8) !bool {
     var token_buf: [512]u8 = undefined;
-    try out.print("{s}  Telegram bot token (required, Enter to skip): ", .{prefix});
+    try out.print("{s}  Telegram bot token [$TELEGRAM_BOT_TOKEN, Enter to skip]: ", .{prefix});
     const token = prompt(out, &token_buf, "", "") orelse return false;
     if (token.len == 0) {
         try out.print("{s}  -> Telegram skipped\n", .{prefix});
@@ -1180,24 +1201,34 @@ pub fn configureTelegramChannel(cfg: *Config, out: *std.Io.Writer, input_buf: []
     const allow_input = prompt(out, input_buf, "", "") orelse return false;
     const allow_from = try parseTelegramAllowFrom(cfg.allocator, allow_input);
 
-    const accounts = try cfg.allocator.alloc(config_mod.TelegramConfig, 1);
-    accounts[0] = .{
-        .account_id = "default",
+    const new_account = config_mod.TelegramConfig{
+        .account_id = try cfg.allocator.dupe(u8, account_id),
         .bot_token = try cfg.allocator.dupe(u8, token),
         .allow_from = allow_from,
     };
-    cfg.channels.telegram = accounts;
+
+    // Append to existing accounts (preserving any previously configured ones)
+    var list = std.ArrayListUnmanaged(config_mod.TelegramConfig).empty;
+    try list.ensureTotalCapacity(cfg.allocator, cfg.channels.telegram.len + 1);
+    for (cfg.channels.telegram) |existing| {
+        // Skip any existing account with the same ID (replaced by the new one)
+        if (std.mem.eql(u8, existing.account_id, account_id)) continue;
+        try list.append(cfg.allocator, existing);
+    }
+    try list.append(cfg.allocator, new_account);
+    cfg.channels.telegram = try list.toOwnedSlice(cfg.allocator);
+
     if (allow_from.len == 1 and std.mem.eql(u8, allow_from[0], "*")) {
-        try out.print("{s}  -> Telegram configured (allow_from=*)\n", .{prefix});
+        try out.print("{s}  -> Telegram configured (account={s}, allow_from=*)\n", .{ prefix, account_id });
     } else {
-        try out.print("{s}  -> Telegram configured ({d} allow_from entries)\n", .{ prefix, allow_from.len });
+        try out.print("{s}  -> Telegram configured (account={s}, {d} allow_from entries)\n", .{ prefix, account_id, allow_from.len });
     }
     return true;
 }
 
-fn configureDiscordChannel(cfg: *Config, out: *std.Io.Writer, input_buf: []u8, prefix: []const u8) !bool {
+fn configureDiscordChannel(cfg: *Config, out: *std.Io.Writer, input_buf: []u8, prefix: []const u8, account_id: []const u8) !bool {
     var token_buf: [512]u8 = undefined;
-    try out.print("{s}  Discord bot token (required, Enter to skip): ", .{prefix});
+    try out.print("{s}  Discord bot token [$DISCORD_BOT_TOKEN, Enter to skip]: ", .{prefix});
     const token = prompt(out, &token_buf, "", "") orelse return false;
     if (token.len == 0) {
         try out.print("{s}  -> Discord skipped\n", .{prefix});
@@ -1207,51 +1238,67 @@ fn configureDiscordChannel(cfg: *Config, out: *std.Io.Writer, input_buf: []u8, p
     try out.print("{s}  Discord guild ID (optional): ", .{prefix});
     const guild_id = prompt(out, input_buf, "", "") orelse return false;
 
-    const accounts = try cfg.allocator.alloc(config_mod.DiscordConfig, 1);
-    accounts[0] = .{
-        .account_id = "default",
+    const new_account = config_mod.DiscordConfig{
+        .account_id = try cfg.allocator.dupe(u8, account_id),
         .token = try cfg.allocator.dupe(u8, token),
         .guild_id = if (guild_id.len > 0) try cfg.allocator.dupe(u8, guild_id) else null,
     };
-    cfg.channels.discord = accounts;
-    try out.print("{s}  -> Discord configured\n", .{prefix});
+
+    var list = std.ArrayListUnmanaged(config_mod.DiscordConfig).empty;
+    try list.ensureTotalCapacity(cfg.allocator, cfg.channels.discord.len + 1);
+    for (cfg.channels.discord) |existing| {
+        if (std.mem.eql(u8, existing.account_id, account_id)) continue;
+        try list.append(cfg.allocator, existing);
+    }
+    try list.append(cfg.allocator, new_account);
+    cfg.channels.discord = try list.toOwnedSlice(cfg.allocator);
+
+    try out.print("{s}  -> Discord configured (account={s})\n", .{ prefix, account_id });
     return true;
 }
 
-fn configureSlackChannel(cfg: *Config, out: *std.Io.Writer, input_buf: []u8, prefix: []const u8) !bool {
+fn configureSlackChannel(cfg: *Config, out: *std.Io.Writer, input_buf: []u8, prefix: []const u8, account_id: []const u8) !bool {
     var bot_token_buf: [512]u8 = undefined;
     var app_token_buf: [512]u8 = undefined;
-    try out.print("{s}  Slack bot token (required, Enter to skip): ", .{prefix});
+    try out.print("{s}  Slack bot token [$SLACK_BOT_TOKEN, Enter to skip]: ", .{prefix});
     const bot_token = prompt(out, &bot_token_buf, "", "") orelse return false;
     if (bot_token.len == 0) {
         try out.print("{s}  -> Slack skipped\n", .{prefix});
         return false;
     }
 
-    try out.print("{s}  Slack app token (optional, for socket mode): ", .{prefix});
+    try out.print("{s}  Slack app token (optional, for socket mode, $SLACK_APP_TOKEN): ", .{prefix});
     const app_token = prompt(out, &app_token_buf, "", "") orelse return false;
 
     var signing_secret: ?[]const u8 = null;
     if (app_token.len == 0) {
-        try out.print("{s}  Slack signing secret (optional, for HTTP mode): ", .{prefix});
+        try out.print("{s}  Slack signing secret (optional, for HTTP mode, $SLACK_SIGNING_SECRET): ", .{prefix});
         const secret = prompt(out, input_buf, "", "") orelse return false;
         if (secret.len > 0) signing_secret = try cfg.allocator.dupe(u8, secret);
     }
 
-    const accounts = try cfg.allocator.alloc(config_mod.SlackConfig, 1);
-    accounts[0] = .{
-        .account_id = "default",
+    const new_account = config_mod.SlackConfig{
+        .account_id = try cfg.allocator.dupe(u8, account_id),
         .mode = if (app_token.len > 0) .socket else .http,
         .bot_token = try cfg.allocator.dupe(u8, bot_token),
         .app_token = if (app_token.len > 0) try cfg.allocator.dupe(u8, app_token) else null,
         .signing_secret = signing_secret,
     };
-    cfg.channels.slack = accounts;
-    try out.print("{s}  -> Slack configured\n", .{prefix});
+
+    var list = std.ArrayListUnmanaged(config_mod.SlackConfig).empty;
+    try list.ensureTotalCapacity(cfg.allocator, cfg.channels.slack.len + 1);
+    for (cfg.channels.slack) |existing| {
+        if (std.mem.eql(u8, existing.account_id, account_id)) continue;
+        try list.append(cfg.allocator, existing);
+    }
+    try list.append(cfg.allocator, new_account);
+    cfg.channels.slack = try list.toOwnedSlice(cfg.allocator);
+
+    try out.print("{s}  -> Slack configured (account={s})\n", .{ prefix, account_id });
     return true;
 }
 
-fn configureMattermostChannel(cfg: *Config, out: *std.Io.Writer, input_buf: []u8, prefix: []const u8) !bool {
+fn configureMattermostChannel(cfg: *Config, out: *std.Io.Writer, input_buf: []u8, prefix: []const u8, account_id: []const u8) !bool {
     var base_url_buf: [512]u8 = undefined;
     try out.print("{s}  Mattermost base URL (required, Enter to skip): ", .{prefix});
     const base_url = prompt(out, &base_url_buf, "", "") orelse return false;
@@ -1260,25 +1307,33 @@ fn configureMattermostChannel(cfg: *Config, out: *std.Io.Writer, input_buf: []u8
         return false;
     }
 
-    try out.print("{s}  Mattermost bot token (required, Enter to skip): ", .{prefix});
+    try out.print("{s}  Mattermost bot token (required, Enter to skip, $MATTERMOST_BOT_TOKEN): ", .{prefix});
     const bot_token = prompt(out, input_buf, "", "") orelse return false;
     if (bot_token.len == 0) {
         try out.print("{s}  -> Mattermost skipped\n", .{prefix});
         return false;
     }
 
-    const accounts = try cfg.allocator.alloc(config_mod.MattermostConfig, 1);
-    accounts[0] = .{
-        .account_id = "default",
+    const new_account = config_mod.MattermostConfig{
+        .account_id = try cfg.allocator.dupe(u8, account_id),
         .bot_token = try cfg.allocator.dupe(u8, bot_token),
         .base_url = try cfg.allocator.dupe(u8, base_url),
     };
-    cfg.channels.mattermost = accounts;
-    try out.print("{s}  -> Mattermost configured\n", .{prefix});
+
+    var list = std.ArrayListUnmanaged(config_mod.MattermostConfig).empty;
+    try list.ensureTotalCapacity(cfg.allocator, cfg.channels.mattermost.len + 1);
+    for (cfg.channels.mattermost) |existing| {
+        if (std.mem.eql(u8, existing.account_id, account_id)) continue;
+        try list.append(cfg.allocator, existing);
+    }
+    try list.append(cfg.allocator, new_account);
+    cfg.channels.mattermost = try list.toOwnedSlice(cfg.allocator);
+
+    try out.print("{s}  -> Mattermost configured (account={s})\n", .{ prefix, account_id });
     return true;
 }
 
-fn configureMatrixChannel(cfg: *Config, out: *std.Io.Writer, _: []u8, prefix: []const u8) !bool {
+fn configureMatrixChannel(cfg: *Config, out: *std.Io.Writer, _: []u8, prefix: []const u8, account_id: []const u8) !bool {
     var homeserver_buf: [512]u8 = undefined;
     var access_token_buf: [512]u8 = undefined;
     var room_id_buf: [512]u8 = undefined;
@@ -1290,7 +1345,7 @@ fn configureMatrixChannel(cfg: *Config, out: *std.Io.Writer, _: []u8, prefix: []
         return false;
     }
 
-    try out.print("{s}  Matrix access token (required, Enter to skip): ", .{prefix});
+    try out.print("{s}  Matrix access token (required, Enter to skip, $MATRIX_ACCESS_TOKEN): ", .{prefix});
     const access_token = prompt(out, &access_token_buf, "", "") orelse return false;
     if (access_token.len == 0) {
         try out.print("{s}  -> Matrix skipped\n", .{prefix});
@@ -1307,21 +1362,29 @@ fn configureMatrixChannel(cfg: *Config, out: *std.Io.Writer, _: []u8, prefix: []
     try out.print("{s}  Matrix user ID (optional, for typing indicators): ", .{prefix});
     const user_id = prompt(out, &user_id_buf, "", "") orelse return false;
 
-    const accounts = try cfg.allocator.alloc(config_mod.MatrixConfig, 1);
-    accounts[0] = .{
-        .account_id = "default",
+    const new_account = config_mod.MatrixConfig{
+        .account_id = try cfg.allocator.dupe(u8, account_id),
         .homeserver = try cfg.allocator.dupe(u8, homeserver),
         .access_token = try cfg.allocator.dupe(u8, access_token),
         .room_id = try cfg.allocator.dupe(u8, room_id),
         .user_id = if (user_id.len > 0) try cfg.allocator.dupe(u8, user_id) else null,
         .allow_from = &[_][]const u8{"*"},
     };
-    cfg.channels.matrix = accounts;
-    try out.print("{s}  -> Matrix configured (allow_from=*)\n", .{prefix});
+
+    var list = std.ArrayListUnmanaged(config_mod.MatrixConfig).empty;
+    try list.ensureTotalCapacity(cfg.allocator, cfg.channels.matrix.len + 1);
+    for (cfg.channels.matrix) |existing| {
+        if (std.mem.eql(u8, existing.account_id, account_id)) continue;
+        try list.append(cfg.allocator, existing);
+    }
+    try list.append(cfg.allocator, new_account);
+    cfg.channels.matrix = try list.toOwnedSlice(cfg.allocator);
+
+    try out.print("{s}  -> Matrix configured (account={s})\n", .{ prefix, account_id });
     return true;
 }
 
-fn configureSignalChannel(cfg: *Config, out: *std.Io.Writer, input_buf: []u8, prefix: []const u8) !bool {
+fn configureSignalChannel(cfg: *Config, out: *std.Io.Writer, input_buf: []u8, prefix: []const u8, account_id: []const u8) !bool {
     var http_url_buf: [512]u8 = undefined;
     var account_buf: [512]u8 = undefined;
     try out.print("{s}  Signal daemon URL [http://127.0.0.1:8080]: ", .{prefix});
@@ -1342,16 +1405,24 @@ fn configureSignalChannel(cfg: *Config, out: *std.Io.Writer, input_buf: []u8, pr
     const ignore_input = prompt(out, input_buf, "", "n") orelse return false;
     const ignore_attachments = ignore_input.len > 0 and (ignore_input[0] == 'y' or ignore_input[0] == 'Y');
 
-    const accounts = try cfg.allocator.alloc(config_mod.SignalConfig, 1);
-    accounts[0] = .{
-        .account_id = "default",
+    const new_account = config_mod.SignalConfig{
+        .account_id = try cfg.allocator.dupe(u8, account_id),
         .http_url = try cfg.allocator.dupe(u8, http_url),
         .account = try cfg.allocator.dupe(u8, account),
         .allow_from = &[_][]const u8{"*"},
         .ignore_attachments = ignore_attachments,
     };
-    cfg.channels.signal = accounts;
-    try out.print("{s}  -> Signal configured (allow_from=*)\n", .{prefix});
+
+    var list = std.ArrayListUnmanaged(config_mod.SignalConfig).empty;
+    try list.ensureTotalCapacity(cfg.allocator, cfg.channels.signal.len + 1);
+    for (cfg.channels.signal) |existing| {
+        if (std.mem.eql(u8, existing.account_id, account_id)) continue;
+        try list.append(cfg.allocator, existing);
+    }
+    try list.append(cfg.allocator, new_account);
+    cfg.channels.signal = try list.toOwnedSlice(cfg.allocator);
+
+    try out.print("{s}  -> Signal configured (account={s})\n", .{ prefix, account_id });
     return true;
 }
 
@@ -1360,7 +1431,7 @@ fn configureWebhookChannel(cfg: *Config, out: *std.Io.Writer, input_buf: []u8, p
     const port_input = prompt(out, input_buf, "", "8080") orelse return false;
     const port = std.fmt.parseInt(u16, port_input, 10) catch 8080;
 
-    try out.print("{s}  Webhook secret (optional): ", .{prefix});
+    try out.print("{s}  Webhook secret (optional, $WEBHOOK_SECRET): ", .{prefix});
     const secret_input = prompt(out, input_buf, "", "") orelse return false;
     cfg.channels.webhook = .{
         .port = port,
@@ -1548,7 +1619,7 @@ pub fn runWizard(allocator: std.mem.Allocator) !void {
     defer cfg.deinit();
 
     // ── Step 1: Provider selection ──
-    try out.writeAll("  Step 1/9: Select a provider\n");
+    try out.writeAll("  Step 1/8: Select a provider\n");
     for (known_providers, 0..) |p, i| {
         try out.print("    [{d}] {s}\n", .{ i + 1, p.label });
     }
@@ -1597,7 +1668,7 @@ pub fn runWizard(allocator: std.mem.Allocator) !void {
 
     // ── Step 2: API key ──
     const env_hint = if (provider_idx < known_providers.len) known_providers[provider_idx].env_var else "API_KEY";
-    try out.print("  Step 2/9: Enter API key (or press Enter to use env var {s}): ", .{env_hint});
+    try out.print("  Step 2/8: API key [${s} or raw key, Enter to skip]: ", .{env_hint});
     const api_key_input = prompt(out, &input_buf, "", "") orelse {
         try out.writeAll("\n  Aborted.\n");
         try out.flush();
@@ -1627,7 +1698,7 @@ pub fn runWizard(allocator: std.mem.Allocator) !void {
     else
         "gpt-5.2";
 
-    try out.writeAll("  Step 3/9: Select a model\n");
+    try out.writeAll("  Step 3/8: Select a model\n");
     try out.writeAll("  Fetching available models...\n");
     try out.flush();
 
@@ -1716,7 +1787,7 @@ pub fn runWizard(allocator: std.mem.Allocator) !void {
     // ── Step 4: Memory backend ──
     const backends = try selectableBackendsForWizard(allocator);
     defer allocator.free(backends);
-    try out.writeAll("  Step 4/9: Memory backend\n");
+    try out.writeAll("  Step 4/8: Memory backend\n");
     for (backends, 0..) |b, i| {
         try out.print("    [{d}] {s}\n", .{ i + 1, b.label });
     }
@@ -1732,7 +1803,7 @@ pub fn runWizard(allocator: std.mem.Allocator) !void {
     try out.print("  -> {s}\n\n", .{backends[mem_idx].label});
 
     // ── Step 5: Tunnel ──
-    try out.writeAll("  Step 5/9: Tunnel\n");
+    try out.writeAll("  Step 5/8: Tunnel\n");
     try out.writeAll("    [1] none\n    [2] cloudflare\n    [3] ngrok\n    [4] tailscale\n");
     try out.writeAll("  Choice [1]: ");
     const tunnel_idx = promptChoice(out, &input_buf, tunnel_options.len, 0) orelse {
@@ -1744,7 +1815,7 @@ pub fn runWizard(allocator: std.mem.Allocator) !void {
     try out.print("  -> {s}\n\n", .{tunnel_options[tunnel_idx]});
 
     // ── Step 6: Autonomy level ──
-    try out.writeAll("  Step 6/9: Autonomy level\n");
+    try out.writeAll("  Step 6/8: Autonomy level\n");
     try out.writeAll("    [1] supervised\n    [2] autonomous\n    [3] fully_autonomous\n");
     try out.writeAll("  Choice [1]: ");
     const autonomy_idx = promptChoice(out, &input_buf, autonomy_options.len, 0) orelse {
@@ -1779,7 +1850,7 @@ pub fn runWizard(allocator: std.mem.Allocator) !void {
     try out.print("  -> {s}\n\n", .{autonomy_options[autonomy_idx]});
 
     // ── Step 7: Channels ──
-    try out.writeAll("  Step 7/9: Configure channels now? [Y/n]: ");
+    try out.writeAll("  Step 7/8: Configure channels now? [Y/n]: ");
     const chan_input = prompt(out, &input_buf, "", "y") orelse {
         try out.writeAll("\n  Aborted.\n");
         try out.flush();
@@ -1792,22 +1863,9 @@ pub fn runWizard(allocator: std.mem.Allocator) !void {
         try out.writeAll("  -> Skipped (CLI enabled by default)\n\n");
     }
 
-    // ── Step 8: Workspace path ──
-    const default_workspace = try getDefaultWorkspace(allocator);
-    try out.print("  Step 8/9: Workspace path [{s}]: ", .{default_workspace});
-    const ws_input = prompt(out, &input_buf, "", default_workspace) orelse {
-        try out.writeAll("\n  Aborted.\n");
-        try out.flush();
-        return;
-    };
-    if (ws_input.len > 0) {
-        cfg.workspace_dir = try cfg.allocator.dupe(u8, ws_input);
-        cfg.workspace_dir_override = cfg.workspace_dir;
-    }
-    try out.print("  -> {s}\n\n", .{cfg.workspace_dir});
-
-    // ── Step 9: Identity (name + vibe) ──
-    try out.writeAll("  Step 9/9: Agent identity\n");
+    // ── Step 8: Identity (name + vibe) ──
+    // Agent name is collected first so the per-agent workspace can be derived.
+    try out.writeAll("  Step 8/8: Agent identity\n");
     try out.writeAll("  Agent name [nullclaw]: ");
     var agent_name_buf: [256]u8 = undefined;
     const agent_name = prompt(out, &agent_name_buf, "", "nullclaw") orelse {
@@ -1825,26 +1883,40 @@ pub fn runWizard(allocator: std.mem.Allocator) !void {
     try out.print("  -> {s} ({s})\n\n", .{ agent_name, agent_vibe });
 
     // ── Apply ──
-    // Ensure parent config directory and workspace directory exist
-    if (std.fs.path.dirname(cfg.workspace_dir)) |parent| {
-        std.fs.makeDirAbsolute(parent) catch |err| switch (err) {
-            error.PathAlreadyExists => {},
-            else => return err,
-        };
-    }
-    std.fs.makeDirAbsolute(cfg.workspace_dir) catch |err| switch (err) {
+    // Derive per-agent workspace path (~/.nullclaw/agents/{name}).
+    // Each agent gets its own workspace so identity files (IDENTITY.md, SOUL.md)
+    // never collide between agents.
+    const home = try platform.getHomeDir(allocator);
+    defer allocator.free(home);
+    const agents_dir = try std.fs.path.join(allocator, &.{ home, ".nullclaw", "agents" });
+    defer allocator.free(agents_dir);
+    const agent_workspace = try std.fs.path.join(allocator, &.{ agents_dir, agent_name });
+    defer allocator.free(agent_workspace);
+
+    // Ensure directories exist (~/.nullclaw, then ~/.nullclaw/agents, then ~/.nullclaw/agents/{name})
+    const nullclaw_dir = try std.fs.path.join(allocator, &.{ home, ".nullclaw" });
+    defer allocator.free(nullclaw_dir);
+    std.fs.makeDirAbsolute(nullclaw_dir) catch |err| switch (err) {
+        error.PathAlreadyExists => {},
+        else => return err,
+    };
+    std.fs.makeDirAbsolute(agents_dir) catch |err| switch (err) {
+        error.PathAlreadyExists => {},
+        else => return err,
+    };
+    std.fs.makeDirAbsolute(agent_workspace) catch |err| switch (err) {
         error.PathAlreadyExists => {},
         else => return err,
     };
 
-    // Scaffold workspace files (with identity pre-filled)
-    try scaffoldWorkspace(allocator, cfg.workspace_dir, &ProjectContext{}, null);
+    // Scaffold workspace files into the per-agent workspace
+    try scaffoldWorkspace(allocator, agent_workspace, &ProjectContext{}, null);
 
     // Write personalized IDENTITY.md over the template
     const identity_content = try identityTemplateWithValues(allocator, agent_name, agent_vibe);
     defer allocator.free(identity_content);
     {
-        const identity_path = try std.fs.path.join(allocator, &.{ cfg.workspace_dir, "IDENTITY.md" });
+        const identity_path = try std.fs.path.join(allocator, &.{ agent_workspace, "IDENTITY.md" });
         defer allocator.free(identity_path);
         const file = try std.fs.createFileAbsolute(identity_path, .{});
         defer file.close();
@@ -1867,7 +1939,7 @@ pub fn runWizard(allocator: std.mem.Allocator) !void {
     try out.print("  [OK] API Key:    {s}\n", .{if (cfg.defaultProviderKey() != null) "set" else "from environment"});
     try out.print("  [OK] Memory:     {s}\n", .{cfg.memory.backend});
     try out.print("  [OK] Tunnel:     {s}\n", .{cfg.tunnel.provider});
-    try out.print("  [OK] Workspace:  {s}\n", .{cfg.workspace_dir});
+    try out.print("  [OK] Workspace:  {s}\n", .{agent_workspace});
     try out.print("  [OK] Config:     {s}\n", .{cfg.config_path});
     try out.writeAll("\n  Next steps:\n");
     if (cfg.defaultProviderKey() == null) {
@@ -3801,21 +3873,27 @@ test "agentExists returns true when agent exists" {
 test "createDefaultAgentEntry creates agent with correct fields" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
+    const alloc = arena.allocator();
     var cfg = Config{
         .workspace_dir = "/tmp/test-workspace",
         .config_path = "/tmp/test-config.json",
-        .allocator = arena.allocator(),
+        .allocator = alloc,
         .default_provider = "anthropic",
         .default_model = "claude-sonnet-4-20250514",
     };
 
     try createDefaultAgentEntry(&cfg, "nullclaw");
 
+    // workspace_dir should be per-agent path (~/.nullclaw/agents/{name}),
+    // NOT the global workspace_dir.
+    const home = try platform.getHomeDir(alloc);
+    const expected_workspace = try std.fs.path.join(alloc, &.{ home, ".nullclaw", "agents", "nullclaw" });
+
     try std.testing.expect(cfg.agents.len == 1);
     try std.testing.expectEqualStrings("nullclaw", cfg.agents[0].name);
     try std.testing.expectEqualStrings("anthropic", cfg.agents[0].provider);
     try std.testing.expectEqualStrings("claude-sonnet-4-20250514", cfg.agents[0].model);
-    try std.testing.expectEqualStrings("/tmp/test-workspace", cfg.agents[0].workspace_dir.?);
+    try std.testing.expectEqualStrings(expected_workspace, cfg.agents[0].workspace_dir.?);
     try std.testing.expect(cfg.agents[0].api_key == null);
 }
 

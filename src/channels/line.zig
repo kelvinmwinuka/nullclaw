@@ -26,7 +26,10 @@ pub const LineChannel = struct {
     }
 
     pub fn initFromConfig(allocator: std.mem.Allocator, cfg: config_types.LineConfig) LineChannel {
-        return init(allocator, cfg);
+        var expanded_cfg = cfg;
+        expanded_cfg.access_token = config_types.expandEnvValue(allocator, cfg.access_token);
+        expanded_cfg.channel_secret = config_types.expandEnvValue(allocator, cfg.channel_secret);
+        return init(allocator, expanded_cfg);
     }
 
     pub fn channelName(_: *LineChannel) []const u8 {

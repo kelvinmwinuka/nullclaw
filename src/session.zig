@@ -25,6 +25,8 @@ const SecurityPolicy = @import("security/policy.zig").SecurityPolicy;
 const streaming = @import("streaming.zig");
 const thread_stacks = @import("thread_stacks.zig");
 const config_types = @import("config_types.zig");
+const context_tokens = @import("agent/context_tokens.zig");
+const max_tokens_resolver = @import("agent/max_tokens.zig");
 const log = std.log.scoped(.session);
 const MESSAGE_LOG_MAX_BYTES: usize = 4096;
 const TOKEN_USAGE_LEDGER_FILENAME = "llm_token_usage.jsonl";
@@ -73,6 +75,12 @@ pub const SessionManager = struct {
     observer: Observer,
     policy: ?*const SecurityPolicy = null,
     agents: []const config_types.NamedAgentConfig,
+    /// Per-agent config override. When set, all sessions created by this
+    /// SessionManager will have the agent's model/provider/temperature/workspace
+    /// applied from the start (no session-key parsing needed).
+    agent_config_override: ?*const config_types.NamedAgentConfig = null,
+    /// Human-readable agent name for log messages. Defaults to "default".
+    agent_name: []const u8 = "default",
 
     mutex: std.Thread.Mutex,
     usage_log_mutex: std.Thread.Mutex,
@@ -156,18 +164,57 @@ pub const SessionManager = struct {
             agent.usage_record_ctx = @ptrCast(self);
         }
 
-        // Per-agent workspace override: extract agent_id from session_key
-        // (format: "agent:{agent_id}:...") and look up matching named agent config.
-        if (self.agents.len > 0) {
-            if (extractAgentId(session_key)) |agent_id| {
-                for (self.agents) |agent_cfg| {
-                    if (std.mem.eql(u8, agent_cfg.name, agent_id)) {
-                        if (agent_cfg.workspace_dir) |ws| {
-                            agent.workspace_dir = ws;
-                        }
-                        break;
-                    }
-                }
+        // Per-agent overrides: if this SessionManager is bound to a specific agent
+        // (via agent_config_override set by AgentRuntime), apply the agent's
+        // model/provider/temperature/workspace/api_key to the Agent instance.
+        // This replaces the old session-key-based lookup since each agent now
+        // has its own SessionManager with the correct config from the start.
+        if (self.agent_config_override) |agent_cfg| {
+            // Model and provider
+            agent.default_provider = agent_cfg.provider;
+            agent.model_name = agent_cfg.model;
+            agent.default_model = agent_cfg.model;
+
+            // Recalculate token limits for the new model
+            agent.token_limit = context_tokens.resolveContextTokens(
+                agent.token_limit_override,
+                agent_cfg.model,
+            );
+            const max_tokens_raw = max_tokens_resolver.resolveMaxTokens(
+                agent.max_tokens_override,
+                agent_cfg.model,
+            );
+            const cap: u32 = @intCast(@min(
+                agent.token_limit,
+                @as(u64, std.math.maxInt(u32)),
+            ));
+            agent.max_tokens = @min(max_tokens_raw, cap);
+
+            // Temperature override
+            if (agent_cfg.temperature) |temp| {
+                agent.temperature = temp;
+            }
+
+            // Workspace directory override
+            if (agent_cfg.workspace_dir) |ws| {
+                agent.workspace_dir = ws;
+            }
+
+            // Per-agent API key: prepend to configured_providers so
+            // resolveApiKeyFromConfig finds it first in linear scan.
+            if (agent_cfg.api_key) |key| {
+                const global = self.config.providers;
+                const entries = try self.allocator.alloc(
+                    config_types.ProviderEntry,
+                    1 + global.len,
+                );
+                entries[0] = .{
+                    .name = agent_cfg.provider,
+                    .api_key = key,
+                };
+                @memcpy(entries[1..], global);
+                agent.configured_providers = entries;
+                agent.configured_providers_owned = true;
             }
         }
 
@@ -388,13 +435,14 @@ pub const SessionManager = struct {
         const session_hash = std.hash.Wyhash.hash(0, session_key);
 
         if (self.config.diagnostics.log_message_receipts) {
-            log.info("message receipt channel={s} session=0x{x} bytes={d}", .{ channel, session_hash, content.len });
+            log.info("[{s}] message receipt channel={s} session=0x{x} bytes={d}", .{ self.agent_name, channel, session_hash, content.len });
         }
         if (self.config.diagnostics.log_message_payloads) {
             const preview = messageLogPreview(content);
             log.info(
-                "message inbound channel={s} session=0x{x} bytes={d} content={f}{s}",
+                "[{s}] message inbound channel={s} session=0x{x} bytes={d} content={f}{s}",
                 .{
+                    self.agent_name,
                     channel,
                     session_hash,
                     content.len,
@@ -462,8 +510,9 @@ pub const SessionManager = struct {
         if (self.config.diagnostics.log_message_payloads) {
             const preview = messageLogPreview(response);
             log.info(
-                "message outbound channel={s} session=0x{x} bytes={d} content={f}{s}",
+                "[{s}] message outbound channel={s} session=0x{x} bytes={d} content={f}{s}",
                 .{
+                    self.agent_name,
                     channel,
                     session_hash,
                     response.len,
@@ -576,7 +625,7 @@ pub const SessionManager = struct {
 /// Extract the agent_id from a session key.
 /// Session keys follow the pattern "agent:{agent_id}:..." (see agent_routing.zig).
 /// Returns null if the key does not match the expected format.
-fn extractAgentId(session_key: []const u8) ?[]const u8 {
+pub fn extractAgentId(session_key: []const u8) ?[]const u8 {
     const prefix = "agent:";
     if (!std.mem.startsWith(u8, session_key, prefix)) return null;
     const rest = session_key[prefix.len..];
@@ -1778,6 +1827,7 @@ test "getOrCreate overrides workspace_dir for matching named agent" {
     cfg.agents = &agents;
 
     var sm = testSessionManager(testing.allocator, &mock, &cfg);
+    sm.agent_config_override = &agents[0];
     defer sm.deinit();
 
     const session = try sm.getOrCreate("agent:helper:telegram:direct:user1");
@@ -1795,6 +1845,7 @@ test "getOrCreate uses default workspace_dir when agent has no override" {
     cfg.agents = &agents;
 
     var sm = testSessionManager(testing.allocator, &mock, &cfg);
+    sm.agent_config_override = &agents[0];
     defer sm.deinit();
 
     const session = try sm.getOrCreate("agent:helper:telegram:direct:user1");
@@ -1815,7 +1866,7 @@ test "getOrCreate uses default workspace_dir for non-matching agent" {
     var sm = testSessionManager(testing.allocator, &mock, &cfg);
     defer sm.deinit();
 
-    // Session key references "unknown" agent, not "helper"
+    // No agent_config_override set — default runtime behavior
     const session = try sm.getOrCreate("agent:unknown:telegram:direct:user1");
     try testing.expectEqualStrings("/tmp/yc_test", session.agent.workspace_dir);
 }
@@ -1834,7 +1885,139 @@ test "getOrCreate uses default workspace_dir for non-agent session keys" {
     var sm = testSessionManager(testing.allocator, &mock, &cfg);
     defer sm.deinit();
 
-    // Session key without "agent:" prefix
+    // Session key without "agent:" prefix, no agent_config_override
     const session = try sm.getOrCreate("telegram:chat1");
     try testing.expectEqualStrings("/tmp/yc_test", session.agent.workspace_dir);
+}
+
+// ---------------------------------------------------------------------------
+// 8b. Per-agent model/provider/temperature/api_key overrides
+// ---------------------------------------------------------------------------
+
+test "getOrCreate applies per-agent model and provider" {
+    var mock = MockProvider{ .response = "ok" };
+    var cfg = testConfig();
+    const agents = [_]config_types.NamedAgentConfig{.{
+        .name = "coder",
+        .provider = "anthropic",
+        .model = "claude-sonnet-4",
+    }};
+    cfg.agents = &agents;
+
+    var sm = testSessionManager(testing.allocator, &mock, &cfg);
+    sm.agent_config_override = &agents[0];
+    defer sm.deinit();
+
+    const session = try sm.getOrCreate("agent:coder:telegram:direct:user1");
+    try testing.expectEqualStrings("anthropic", session.agent.default_provider);
+    try testing.expectEqualStrings("claude-sonnet-4", session.agent.model_name);
+    try testing.expectEqualStrings("claude-sonnet-4", session.agent.default_model);
+}
+
+test "getOrCreate applies per-agent temperature" {
+    var mock = MockProvider{ .response = "ok" };
+    var cfg = testConfig();
+    const agents = [_]config_types.NamedAgentConfig{.{
+        .name = "creative",
+        .provider = "openai",
+        .model = "gpt-4",
+        .temperature = 0.9,
+    }};
+    cfg.agents = &agents;
+
+    var sm = testSessionManager(testing.allocator, &mock, &cfg);
+    sm.agent_config_override = &agents[0];
+    defer sm.deinit();
+
+    const session = try sm.getOrCreate("agent:creative:telegram:direct:user1");
+    try testing.expectEqual(@as(f64, 0.9), session.agent.temperature);
+}
+
+test "getOrCreate preserves global temperature when agent has no override" {
+    var mock = MockProvider{ .response = "ok" };
+    var cfg = testConfig();
+    cfg.default_temperature = 0.5;
+    const agents = [_]config_types.NamedAgentConfig{.{
+        .name = "helper",
+        .provider = "openai",
+        .model = "gpt-4",
+    }};
+    cfg.agents = &agents;
+
+    var sm = testSessionManager(testing.allocator, &mock, &cfg);
+    sm.agent_config_override = &agents[0];
+    defer sm.deinit();
+
+    const session = try sm.getOrCreate("agent:helper:telegram:direct:user1");
+    try testing.expectEqual(@as(f64, 0.5), session.agent.temperature);
+}
+
+test "getOrCreate applies per-agent api_key via configured_providers" {
+    var mock = MockProvider{ .response = "ok" };
+    var cfg = testConfig();
+    const agents = [_]config_types.NamedAgentConfig{.{
+        .name = "secure",
+        .provider = "anthropic",
+        .model = "claude-sonnet-4",
+        .api_key = "test-agent-key",
+    }};
+    cfg.agents = &agents;
+
+    var sm = testSessionManager(testing.allocator, &mock, &cfg);
+    sm.agent_config_override = &agents[0];
+    defer sm.deinit();
+
+    const session = try sm.getOrCreate("agent:secure:telegram:direct:user1");
+    try testing.expect(session.agent.configured_providers_owned);
+    try testing.expect(session.agent.configured_providers.len >= 1);
+    try testing.expectEqualStrings("anthropic", session.agent.configured_providers[0].name);
+    try testing.expectEqualStrings("test-agent-key", session.agent.configured_providers[0].api_key.?);
+}
+
+test "getOrCreate recalculates token limits for per-agent model" {
+    var mock = MockProvider{ .response = "ok" };
+    var cfg = testConfig();
+    // Default config uses "test/mock-model" which gets DEFAULT_CONTEXT_TOKENS.
+    // Named agent uses "claude-sonnet-4" which has known limits.
+    const agents = [_]config_types.NamedAgentConfig{.{
+        .name = "coder",
+        .provider = "anthropic",
+        .model = "claude-sonnet-4",
+    }};
+    cfg.agents = &agents;
+
+    var sm = testSessionManager(testing.allocator, &mock, &cfg);
+    sm.agent_config_override = &agents[0];
+    defer sm.deinit();
+
+    const session = try sm.getOrCreate("agent:coder:telegram:direct:user1");
+    // claude-sonnet-4 should get model-specific limits, not the default mock-model's
+    const expected_token_limit = context_tokens.resolveContextTokens(null, "claude-sonnet-4");
+    try testing.expectEqual(expected_token_limit, session.agent.token_limit);
+}
+
+test "getOrCreate applies all per-agent overrides together" {
+    var mock = MockProvider{ .response = "ok" };
+    var cfg = testConfig();
+    const agents = [_]config_types.NamedAgentConfig{.{
+        .name = "zoiy",
+        .provider = "anthropic",
+        .model = "claude-sonnet-4",
+        .temperature = 0.3,
+        .workspace_dir = "/tmp/agent_zoiy",
+        .api_key = "zoiy-key",
+    }};
+    cfg.agents = &agents;
+
+    var sm = testSessionManager(testing.allocator, &mock, &cfg);
+    sm.agent_config_override = &agents[0];
+    defer sm.deinit();
+
+    const session = try sm.getOrCreate("agent:zoiy:telegram:direct:user1");
+    try testing.expectEqualStrings("anthropic", session.agent.default_provider);
+    try testing.expectEqualStrings("claude-sonnet-4", session.agent.model_name);
+    try testing.expectEqual(@as(f64, 0.3), session.agent.temperature);
+    try testing.expectEqualStrings("/tmp/agent_zoiy", session.agent.workspace_dir);
+    try testing.expect(session.agent.configured_providers_owned);
+    try testing.expectEqualStrings("zoiy-key", session.agent.configured_providers[0].api_key.?);
 }

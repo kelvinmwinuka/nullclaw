@@ -106,9 +106,9 @@ pub const IrcChannel = struct {
             cfg.username,
             cfg.channels,
             cfg.allow_from,
-            cfg.server_password,
-            cfg.nickserv_password,
-            cfg.sasl_password,
+            config_types.expandOptEnvValue(allocator, cfg.server_password),
+            config_types.expandOptEnvValue(allocator, cfg.nickserv_password),
+            config_types.expandOptEnvValue(allocator, cfg.sasl_password),
             cfg.tls,
         );
         ch.account_id = cfg.account_id;

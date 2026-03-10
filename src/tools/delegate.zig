@@ -5,6 +5,7 @@ const ToolResult = root.ToolResult;
 const JsonObjectMap = root.JsonObjectMap;
 const Config = @import("../config.zig").Config;
 const NamedAgentConfig = @import("../config.zig").NamedAgentConfig;
+const config_types = @import("../config_types.zig");
 const providers = @import("../providers/root.zig");
 
 /// Delegate tool — delegates a subtask to a named sub-agent with a different
@@ -83,7 +84,7 @@ pub const DelegateTool = struct {
         // Determine system prompt, API key, provider, model from agent config or defaults
         if (agent_cfg) |ac| {
             // Use agent-specific config via completeWithSystem
-            const api_key = ac.api_key orelse self.fallback_api_key;
+            const api_key = config_types.expandOptEnvValue(allocator, ac.api_key) orelse self.fallback_api_key;
             const sys_prompt = ac.system_prompt orelse "You are a helpful assistant. Respond concisely.";
 
             const cfg = .{

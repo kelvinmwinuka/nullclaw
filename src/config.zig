@@ -99,6 +99,20 @@ pub const NostrConfig = config_types.NostrConfig;
 
 // ── Top-level Config ────────────────────────────────────────────
 
+/// Resolve a config value that may be an environment variable reference.
+/// Supports two formats: `$VAR_NAME` and `${VAR_NAME}`. The entire value must
+/// be a reference — inline interpolation (e.g. `prefix-$VAR-suffix`) is not
+/// supported, which is appropriate for secrets.
+///
+/// Returns the environment variable value (allocated via `allocator`) if found,
+/// or the original string unchanged if it is not an env reference or the
+/// Expand a `$VAR` or `${VAR}` reference to its environment variable value.
+/// Re-exported from config_types for backward compatibility.
+pub const expandEnvValue = config_types.expandEnvValue;
+
+/// Convenience: expand an optional credential value, returning null if null.
+pub const expandOptEnvValue = config_types.expandOptEnvValue;
+
 pub const Config = struct {
     // Computed paths (not serialized)
     workspace_dir: []const u8,
@@ -163,9 +177,10 @@ pub const Config = struct {
     arena: ?*std.heap.ArenaAllocator = null,
 
     /// Look up a provider's API key from the providers list.
+    /// Lazily expands `$VAR` references using the config arena allocator.
     pub fn getProviderKey(self: *const Config, name: []const u8) ?[]const u8 {
         for (self.providers) |e| {
-            if (std.mem.eql(u8, e.name, name)) return e.api_key;
+            if (std.mem.eql(u8, e.name, name)) return expandOptEnvValue(self.allocator, e.api_key);
         }
         return null;
     }
@@ -212,6 +227,120 @@ pub const Config = struct {
         self.gateway_port = self.gateway.port;
         self.workspace_only = self.autonomy.workspace_only;
         self.max_actions_per_hour = self.autonomy.max_actions_per_hour;
+    }
+
+    /// Expand environment variable references (`$VAR` / `${VAR}`) in all
+    /// sensitive config fields. Called during `load()` after JSON parsing
+    /// and before `applyEnvOverrides()` so that env overrides take final
+    /// precedence.
+    ///
+    /// Supports optional (`?[]const u8`) and non-optional (`[]const u8`)
+    /// credential fields. Uses the config arena allocator so expanded
+    /// values are freed automatically on `deinit()`.
+    pub fn expandEnvRefs(self: *Config) void {
+        const a = self.allocator;
+
+        // Helper: expand an optional credential field.
+        const Opt = struct {
+            fn expand(alloc: std.mem.Allocator, field: *?[]const u8) void {
+                if (field.*) |val| field.* = expandEnvValue(alloc, val);
+            }
+        };
+        // Helper: expand a non-optional credential field.
+        const NonOpt = struct {
+            fn expand(alloc: std.mem.Allocator, field: *[]const u8) void {
+                field.* = expandEnvValue(alloc, field.*);
+            }
+        };
+
+        // ── Provider API keys ──
+        for (@constCast(self.providers)) |*entry| {
+            Opt.expand(a, &entry.api_key);
+        }
+
+        // ── Named agent API keys ──
+        for (@constCast(self.agents)) |*agent| {
+            Opt.expand(a, &agent.api_key);
+        }
+
+        // ── Model route API keys ──
+        for (@constCast(self.model_routes)) |*route| {
+            Opt.expand(a, &route.api_key);
+        }
+
+        // ── Channel credentials ──
+        const ch = &self.channels;
+
+        for (@constCast(ch.telegram)) |*t| {
+            NonOpt.expand(a, &t.bot_token);
+        }
+        for (@constCast(ch.discord)) |*d| {
+            NonOpt.expand(a, &d.token);
+        }
+        for (@constCast(ch.slack)) |*s| {
+            NonOpt.expand(a, &s.bot_token);
+            Opt.expand(a, &s.app_token);
+            Opt.expand(a, &s.signing_secret);
+        }
+        if (ch.webhook) |*w| {
+            Opt.expand(a, &w.secret);
+        }
+        for (@constCast(ch.matrix)) |*m| {
+            NonOpt.expand(a, &m.access_token);
+        }
+        for (@constCast(ch.mattermost)) |*mm| {
+            NonOpt.expand(a, &mm.bot_token);
+        }
+        for (@constCast(ch.whatsapp)) |*wa| {
+            NonOpt.expand(a, &wa.access_token);
+            Opt.expand(a, &wa.app_secret);
+            NonOpt.expand(a, &wa.verify_token);
+        }
+        for (@constCast(ch.irc)) |*irc| {
+            Opt.expand(a, &irc.server_password);
+            Opt.expand(a, &irc.nickserv_password);
+            Opt.expand(a, &irc.sasl_password);
+        }
+        for (@constCast(ch.lark)) |*l| {
+            NonOpt.expand(a, &l.app_secret);
+            Opt.expand(a, &l.encrypt_key);
+            Opt.expand(a, &l.verification_token);
+        }
+        for (@constCast(ch.dingtalk)) |*dt| {
+            NonOpt.expand(a, &dt.client_secret);
+        }
+        for (@constCast(ch.email)) |*em| {
+            NonOpt.expand(a, &em.password);
+        }
+        for (@constCast(ch.line)) |*ln| {
+            NonOpt.expand(a, &ln.access_token);
+            NonOpt.expand(a, &ln.channel_secret);
+        }
+        for (@constCast(ch.qq)) |*q| {
+            NonOpt.expand(a, &q.app_secret);
+            NonOpt.expand(a, &q.bot_token);
+        }
+        for (@constCast(ch.onebot)) |*ob| {
+            Opt.expand(a, &ob.access_token);
+        }
+        for (@constCast(ch.web)) |*w| {
+            Opt.expand(a, &w.auth_token);
+            Opt.expand(a, &w.relay_token);
+        }
+        if (ch.nostr) |ns| {
+            NonOpt.expand(a, &ns.private_key);
+        }
+
+        // ── Memory credentials ──
+        NonOpt.expand(a, &self.memory.redis.password);
+        NonOpt.expand(a, &self.memory.postgres.url);
+        NonOpt.expand(a, &self.memory.api.api_key);
+        NonOpt.expand(a, &self.memory.search.store.qdrant_api_key);
+        NonOpt.expand(a, &self.memory.api.url);
+
+        // ── Composio / Browser API keys ──
+        Opt.expand(a, &self.composio.api_key);
+        Opt.expand(a, &self.browser.computer_use.api_key);
     }
 
     pub fn load(backing_allocator: std.mem.Allocator) !Config {
@@ -269,6 +398,10 @@ pub const Config = struct {
         if (cfg.channels.nostr) |ns| {
             ns.config_dir = std.fs.path.dirname(config_path) orelse ".";
         }
+
+        // NOTE: Credential $VAR references are expanded lazily at consumption
+        // points (channel init, provider resolution, etc.) so that save()
+        // preserves the original $VAR strings in the config file.
 
         // Environment variable overrides
         cfg.applyEnvOverrides();
@@ -4416,4 +4549,190 @@ test "NostrConfig dm_relays default is auth.nostr1.com" {
     };
     try std.testing.expectEqual(@as(usize, 1), cfg.dm_relays.len);
     try std.testing.expectEqualStrings("wss://auth.nostr1.com", cfg.dm_relays[0]);
+}
+
+// ── Environment variable expansion tests ────────────────────────
+
+test "expandEnvValue returns literal string unchanged" {
+    const allocator = std.testing.allocator;
+    // No $ prefix → returned as-is (no allocation)
+    try std.testing.expectEqualStrings("sk-abc123", expandEnvValue(allocator, "sk-abc123"));
+    try std.testing.expectEqualStrings("", expandEnvValue(allocator, ""));
+    try std.testing.expectEqualStrings("a", expandEnvValue(allocator, "a"));
+}
+
+test "expandEnvValue resolves $HOME" {
+    const allocator = std.testing.allocator;
+    // $HOME is always set on macOS/Linux
+    const result = expandEnvValue(allocator, "$HOME");
+    // Must not be the literal "$HOME" — it should have been expanded
+    try std.testing.expect(!std.mem.eql(u8, result, "$HOME"));
+    try std.testing.expect(result.len > 0);
+    // The result is heap-allocated by getEnvVarOwned — free it
+    allocator.free(result);
+}
+
+test "expandEnvValue resolves ${HOME}" {
+    const allocator = std.testing.allocator;
+    const result = expandEnvValue(allocator, "${HOME}");
+    try std.testing.expect(!std.mem.eql(u8, result, "${HOME}"));
+    try std.testing.expect(result.len > 0);
+    allocator.free(result);
+}
+
+test "expandEnvValue returns unset var as-is" {
+    const allocator = std.testing.allocator;
+    // A var name that is extremely unlikely to exist in the environment
+    const result = expandEnvValue(allocator, "$_NULLCLAW_NONEXISTENT_TEST_VAR_XYZ_999");
+    try std.testing.expectEqualStrings("$_NULLCLAW_NONEXISTENT_TEST_VAR_XYZ_999", result);
+}
+
+test "expandEnvValue handles malformed ${} gracefully" {
+    const allocator = std.testing.allocator;
+    // Missing closing brace → returned as-is
+    try std.testing.expectEqualStrings("${UNCLOSED", expandEnvValue(allocator, "${UNCLOSED"));
+    // Empty var name inside braces → returned as-is
+    try std.testing.expectEqualStrings("${}", expandEnvValue(allocator, "${}"));
+    // Just a dollar sign → too short, returned as-is
+    try std.testing.expectEqualStrings("$", expandEnvValue(allocator, "$"));
+}
+
+test "expandEnvRefs expands provider and agent api_key fields" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    const json =
+        \\{
+        \\  "models": {"providers": {"anthropic": {"api_key": "$HOME"}}},
+        \\  "agents": {"list": [
+        \\    {"name": "test", "provider": "openai", "model": "gpt-4", "api_key": "${HOME}"}
+        \\  ]}
+        \\}
+    ;
+
+    var cfg = Config{
+        .workspace_dir = "/tmp/yc",
+        .config_path = "/tmp/yc/config.json",
+        .allocator = allocator,
+    };
+    try cfg.parseJson(json);
+
+    // Before expansion, values are literal $HOME / ${HOME}
+    try std.testing.expectEqualStrings("$HOME", cfg.providers[0].api_key.?);
+    try std.testing.expectEqualStrings("${HOME}", cfg.agents[0].api_key.?);
+
+    cfg.expandEnvRefs();
+
+    // After expansion, values should be the actual HOME path
+    const home = try std.process.getEnvVarOwned(allocator, "HOME");
+    try std.testing.expectEqualStrings(home, cfg.providers[0].api_key.?);
+    try std.testing.expectEqualStrings(home, cfg.agents[0].api_key.?);
+}
+
+test "expandEnvRefs preserves literal api_key values" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    const json =
+        \\{
+        \\  "models": {"providers": {"anthropic": {"api_key": "sk-ant-literal-key"}}},
+        \\  "agents": {"list": [
+        \\    {"name": "test", "provider": "openai", "model": "gpt-4", "api_key": "sk-openai-literal"}
+        \\  ]}
+        \\}
+    ;
+
+    var cfg = Config{
+        .workspace_dir = "/tmp/yc",
+        .config_path = "/tmp/yc/config.json",
+        .allocator = allocator,
+    };
+    try cfg.parseJson(json);
+    cfg.expandEnvRefs();
+
+    // Literal keys (no $ prefix) must remain unchanged
+    try std.testing.expectEqualStrings("sk-ant-literal-key", cfg.providers[0].api_key.?);
+    try std.testing.expectEqualStrings("sk-openai-literal", cfg.agents[0].api_key.?);
+}
+
+test "getProviderKey lazily expands env var references" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    const json =
+        \\{
+        \\  "models": {"providers": {"testprov": {"api_key": "$HOME"}}}
+        \\}
+    ;
+
+    var cfg = Config{
+        .workspace_dir = "/tmp/yc",
+        .config_path = "/tmp/yc/config.json",
+        .allocator = allocator,
+    };
+    try cfg.parseJson(json);
+
+    // Raw config value should still be $HOME (no eager expansion)
+    try std.testing.expectEqualStrings("$HOME", cfg.providers[0].api_key.?);
+
+    // getProviderKey should lazily expand
+    const key = cfg.getProviderKey("testprov") orelse return error.TestUnexpectedResult;
+    const home = try std.process.getEnvVarOwned(allocator, "HOME");
+    try std.testing.expectEqualStrings(home, key);
+}
+
+test "getProviderKey returns literal keys unchanged" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    const json =
+        \\{
+        \\  "models": {"providers": {"testprov": {"api_key": "sk-literal-key-123"}}}
+        \\}
+    ;
+
+    var cfg = Config{
+        .workspace_dir = "/tmp/yc",
+        .config_path = "/tmp/yc/config.json",
+        .allocator = allocator,
+    };
+    try cfg.parseJson(json);
+
+    const key = cfg.getProviderKey("testprov") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("sk-literal-key-123", key);
+}
+
+test "expandEnvValue and expandOptEnvValue in config_types" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    // Literal value — returned as-is (no allocation)
+    const literal = config_types.expandEnvValue(allocator, "literal-value");
+    try std.testing.expectEqualStrings("literal-value", literal);
+
+    // $HOME — should expand to the real HOME path
+    const expanded = config_types.expandEnvValue(allocator, "$HOME");
+    const home = try std.process.getEnvVarOwned(allocator, "HOME");
+    try std.testing.expectEqualStrings(home, expanded);
+
+    // ${HOME} — braced syntax
+    const braced = config_types.expandEnvValue(allocator, "${HOME}");
+    try std.testing.expectEqualStrings(home, braced);
+
+    // Null optional — returns null
+    const null_opt = config_types.expandOptEnvValue(allocator, null);
+    try std.testing.expect(null_opt == null);
+
+    // Non-null optional — expands normally
+    const some_opt = config_types.expandOptEnvValue(allocator, "$HOME");
+    try std.testing.expectEqualStrings(home, some_opt.?);
+
+    // Unset variable — returns original string
+    const unset = config_types.expandEnvValue(allocator, "$NULLCLAW_DEFINITELY_NOT_SET_12345");
+    try std.testing.expectEqualStrings("$NULLCLAW_DEFINITELY_NOT_SET_12345", unset);
 }

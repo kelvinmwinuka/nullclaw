@@ -30,7 +30,7 @@ pub const DingTalkChannel = struct {
         return init(
             allocator,
             cfg.client_id,
-            cfg.client_secret,
+            config_types.expandEnvValue(allocator, cfg.client_secret),
             cfg.allow_from,
         );
     }

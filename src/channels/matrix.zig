@@ -48,7 +48,7 @@ pub const MatrixChannel = struct {
     }
 
     pub fn initFromConfig(allocator: std.mem.Allocator, cfg: config_types.MatrixConfig) MatrixChannel {
-        var ch = init(allocator, cfg.homeserver, cfg.access_token, cfg.room_id, cfg.allow_from);
+        var ch = init(allocator, cfg.homeserver, config_types.expandEnvValue(allocator, cfg.access_token), cfg.room_id, cfg.allow_from);
         ch.account_id = cfg.account_id;
         ch.user_id = cfg.user_id;
         ch.group_allow_from = cfg.group_allow_from;

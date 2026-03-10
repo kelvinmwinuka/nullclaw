@@ -65,7 +65,9 @@ pub const NostrChannel = struct {
     /// Alias for `init` — allows ChannelManager to instantiate this channel
     /// via the generic `initFromConfig(allocator, cfg)` convention.
     pub fn initFromConfig(allocator: Allocator, config: config_types.NostrConfig) NostrChannel {
-        return init(allocator, config);
+        var expanded_config = config;
+        expanded_config.private_key = config_types.expandEnvValue(allocator, config.private_key);
+        return init(allocator, expanded_config);
     }
 
     pub fn deinit(self: *NostrChannel) void {

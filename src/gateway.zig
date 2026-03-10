@@ -835,7 +835,7 @@ pub fn jsonIntField(json: []const u8, key: []const u8) ?i64 {
 
 fn findWhatsAppConfigByVerifyToken(cfg: *const Config, verify_token: []const u8) ?*const config_types.WhatsAppConfig {
     for (cfg.channels.whatsapp) |*wa_cfg| {
-        if (std.mem.eql(u8, wa_cfg.verify_token, verify_token)) return wa_cfg;
+        if (std.mem.eql(u8, config_types.expandEnvValue(cfg.allocator, wa_cfg.verify_token), verify_token)) return wa_cfg;
     }
     return null;
 }
@@ -926,7 +926,7 @@ fn selectLineConfigBySignature(
 
     if (signature) |sig| {
         for (cfg.channels.line) |*line_cfg| {
-            if (channels.line.LineChannel.verifySignature(body, sig, line_cfg.channel_secret)) {
+            if (channels.line.LineChannel.verifySignature(body, sig, config_types.expandEnvValue(cfg.allocator, line_cfg.channel_secret))) {
                 return line_cfg;
             }
         }
@@ -941,7 +941,8 @@ fn findLarkConfigByVerificationToken(
     verification_token: []const u8,
 ) ?*const config_types.LarkConfig {
     for (cfg.channels.lark) |*lark_cfg| {
-        if (std.mem.eql(u8, lark_cfg.verification_token orelse "", verification_token)) {
+        const expanded_vt = if (lark_cfg.verification_token) |vt| config_types.expandEnvValue(cfg.allocator, vt) else "";
+        if (std.mem.eql(u8, expanded_vt, verification_token)) {
             return lark_cfg;
         }
     }
@@ -1101,7 +1102,7 @@ fn findSlackConfigForRequest(
         if (slack_cfg.mode != .http) continue;
         if (!std.mem.eql(u8, normalizeSlackWebhookPath(slack_cfg.webhook_path), base_path)) continue;
 
-        const secret = slack_cfg.signing_secret orelse continue;
+        const secret = config_types.expandEnvValue(allocator, slack_cfg.signing_secret orelse continue);
         if (timestamp_header == null or signature_header == null) continue;
         if (verifySlackSignature(
             allocator,
@@ -1718,7 +1719,7 @@ fn handleTelegramWebhookRoute(ctx: *WebhookHandlerContext) void {
         var tg_allow_from = ctx.state.telegram_allow_from;
         var tg_account_id = ctx.state.telegram_account_id;
         if (selectTelegramConfig(ctx.config_opt, ctx.target)) |tg_cfg| {
-            tg_bot_token = tg_cfg.bot_token;
+            tg_bot_token = config_types.expandEnvValue(ctx.req_allocator, tg_cfg.bot_token);
             tg_allow_from = tg_cfg.allow_from;
             tg_account_id = tg_cfg.account_id;
         }
@@ -1795,7 +1796,7 @@ fn handleWhatsAppWebhookRoute(ctx: *WebhookHandlerContext) void {
         const challenge = parseQueryParam(ctx.target, "hub.challenge");
         var wa_verify_token = ctx.state.whatsapp_verify_token;
         if (selectWhatsAppConfig(ctx.config_opt, null, token)) |wa_cfg| {
-            wa_verify_token = wa_cfg.verify_token;
+            wa_verify_token = config_types.expandEnvValue(ctx.req_allocator, wa_cfg.verify_token);
         }
 
         if (mode != null and challenge != null and token != null and
@@ -1833,8 +1834,8 @@ fn handleWhatsAppWebhookRoute(ctx: *WebhookHandlerContext) void {
     var wa_group_policy = ctx.state.whatsapp_group_policy;
     var wa_account_id = ctx.state.whatsapp_account_id;
     if (selectWhatsAppConfig(ctx.config_opt, wa_body, null)) |wa_cfg| {
-        wa_app_secret = wa_cfg.app_secret orelse "";
-        wa_access_token = wa_cfg.access_token;
+        wa_app_secret = if (wa_cfg.app_secret) |s| config_types.expandEnvValue(ctx.req_allocator, s) else "";
+        wa_access_token = config_types.expandEnvValue(ctx.req_allocator, wa_cfg.access_token);
         wa_allow_from = wa_cfg.allow_from;
         wa_group_allow_from = wa_cfg.group_allow_from;
         wa_groups = wa_cfg.groups;
@@ -2230,13 +2231,13 @@ fn handleLineWebhookRoute(ctx: *WebhookHandlerContext) void {
                     ctx.response_body = "{\"error\":\"invalid signature\"}";
                     return;
                 };
-                line_channel_secret = matched_line_cfg.channel_secret;
-                line_access_token = matched_line_cfg.access_token;
+                line_channel_secret = config_types.expandEnvValue(ctx.req_allocator, matched_line_cfg.channel_secret);
+                line_access_token = config_types.expandEnvValue(ctx.req_allocator, matched_line_cfg.access_token);
                 line_allow_from = matched_line_cfg.allow_from;
                 line_account_id = matched_line_cfg.account_id;
             } else if (cfg.channels.linePrimary()) |line_cfg| {
-                line_channel_secret = line_cfg.channel_secret;
-                line_access_token = line_cfg.access_token;
+                line_channel_secret = config_types.expandEnvValue(ctx.req_allocator, line_cfg.channel_secret);
+                line_access_token = config_types.expandEnvValue(ctx.req_allocator, line_cfg.access_token);
                 line_allow_from = line_cfg.allow_from;
                 line_account_id = line_cfg.account_id;
             }
@@ -2339,9 +2340,9 @@ fn handleLarkWebhookRoute(ctx: *WebhookHandlerContext) void {
     var lark_allow_from = ctx.state.lark_allow_from;
     var lark_account_id = ctx.state.lark_account_id;
     if (selectLarkConfig(ctx.config_opt, body)) |lark_cfg| {
-        lark_verification_token = lark_cfg.verification_token orelse "";
+        lark_verification_token = if (lark_cfg.verification_token) |vt| config_types.expandEnvValue(ctx.req_allocator, vt) else "";
         lark_app_id = lark_cfg.app_id;
-        lark_app_secret = lark_cfg.app_secret;
+        lark_app_secret = config_types.expandEnvValue(ctx.req_allocator, lark_cfg.app_secret);
         lark_allow_from = lark_cfg.allow_from;
         lark_account_id = lark_cfg.account_id;
     }
@@ -2572,14 +2573,14 @@ pub fn run(allocator: std.mem.Allocator, host: []const u8, port: u16, config_ptr
             cfg.gateway.paired_tokens,
         );
         if (cfg.channels.telegramPrimary()) |tg_cfg| {
-            state.telegram_bot_token = tg_cfg.bot_token;
+            state.telegram_bot_token = config_types.expandEnvValue(cfg.allocator, tg_cfg.bot_token);
             state.telegram_allow_from = tg_cfg.allow_from;
             state.telegram_account_id = tg_cfg.account_id;
         }
         if (cfg.channels.whatsappPrimary()) |wa_cfg| {
-            state.whatsapp_verify_token = wa_cfg.verify_token;
-            state.whatsapp_app_secret = wa_cfg.app_secret orelse "";
-            state.whatsapp_access_token = wa_cfg.access_token;
+            state.whatsapp_verify_token = config_types.expandEnvValue(cfg.allocator, wa_cfg.verify_token);
+            state.whatsapp_app_secret = if (wa_cfg.app_secret) |s| config_types.expandEnvValue(cfg.allocator, s) else "";
+            state.whatsapp_access_token = config_types.expandEnvValue(cfg.allocator, wa_cfg.access_token);
             state.whatsapp_allow_from = wa_cfg.allow_from;
             state.whatsapp_group_allow_from = wa_cfg.group_allow_from;
             state.whatsapp_groups = wa_cfg.groups;
@@ -2587,15 +2588,15 @@ pub fn run(allocator: std.mem.Allocator, host: []const u8, port: u16, config_ptr
             state.whatsapp_account_id = wa_cfg.account_id;
         }
         if (cfg.channels.linePrimary()) |line_cfg| {
-            state.line_channel_secret = line_cfg.channel_secret;
-            state.line_access_token = line_cfg.access_token;
+            state.line_channel_secret = config_types.expandEnvValue(cfg.allocator, line_cfg.channel_secret);
+            state.line_access_token = config_types.expandEnvValue(cfg.allocator, line_cfg.access_token);
             state.line_allow_from = line_cfg.allow_from;
             state.line_account_id = line_cfg.account_id;
         }
         if (cfg.channels.larkPrimary()) |lark_cfg| {
-            state.lark_verification_token = lark_cfg.verification_token orelse "";
+            state.lark_verification_token = if (lark_cfg.verification_token) |vt| config_types.expandEnvValue(cfg.allocator, vt) else "";
             state.lark_app_id = lark_cfg.app_id;
-            state.lark_app_secret = lark_cfg.app_secret;
+            state.lark_app_secret = config_types.expandEnvValue(cfg.allocator, lark_cfg.app_secret);
             state.lark_allow_from = lark_cfg.allow_from;
             state.lark_account_id = lark_cfg.account_id;
         }

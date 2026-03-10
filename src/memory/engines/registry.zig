@@ -273,7 +273,7 @@ pub fn resolvePaths(
     var pg_connect_timeout_secs: u32 = 30;
     if (postgres_cfg) |pcfg| {
         if (pcfg.url.len > 0) {
-            pg_url = try allocator.dupeZ(u8, pcfg.url);
+            pg_url = try allocator.dupeZ(u8, config_types.expandEnvValue(allocator, pcfg.url));
         }
         pg_schema = pcfg.schema;
         pg_table = pcfg.table;
@@ -336,7 +336,7 @@ fn createRedis(allocator: std.mem.Allocator, cfg: BackendConfig) !BackendInstanc
     impl_.* = try redis_engine.RedisMemory.init(allocator, .{
         .host = rcfg.host,
         .port = rcfg.port,
-        .password = if (rcfg.password.len > 0) rcfg.password else null,
+        .password = if (rcfg.password.len > 0) config_types.expandEnvValue(allocator, rcfg.password) else null,
         .db_index = rcfg.db_index,
         .key_prefix = rcfg.key_prefix,
         .ttl_seconds = if (rcfg.ttl_seconds > 0) rcfg.ttl_seconds else null,
