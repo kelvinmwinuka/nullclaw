@@ -326,7 +326,7 @@ fn runAdd(allocator: std.mem.Allocator, out: *std.Io.Writer, args: []const [:0]c
         try out.print("  [OK] Telegram:   bound (account_id={s})\n", .{agent_name});
     }
     try out.writeAll("\n  Next steps:\n");
-    try out.print("    1. Start this agent:  nullclaw agent {s} -m \"Hello!\"\n", .{agent_name});
+    try out.print("    1. Start this agent:  nullclaw agent -n {s} -m \"Hello!\"\n", .{agent_name});
     try out.print("    2. Edit identity:     {s}/IDENTITY.md\n", .{workspace_dir});
     try out.print("    3. Edit personality:  {s}/SOUL.md\n", .{workspace_dir});
     try out.writeAll("\n");
