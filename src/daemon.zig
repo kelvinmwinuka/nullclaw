@@ -801,15 +801,16 @@ pub fn run(allocator: std.mem.Allocator, config: *const Config, host: []const u8
     // Scaffold each agent's per-agent workspace rather than the global workspace,
     // so identity files (IDENTITY.md, SOUL.md) are placed where the agent runtime
     // actually reads them from.
+    // Always scaffold the global workspace — the heartbeat thread and other
+    // components use config.workspace_dir even when per-agent workspaces exist.
+    try onboard.scaffoldWorkspace(allocator, config.workspace_dir, &onboard.ProjectContext{}, null);
+
     if (config.agents.len > 0) {
         for (config.agents) |agent| {
             if (agent.workspace_dir) |ws| {
                 try onboard.scaffoldWorkspace(allocator, ws, &onboard.ProjectContext{}, null);
             }
         }
-    } else {
-        // Backward compat: no agents configured, fall back to global workspace
-        try onboard.scaffoldWorkspace(allocator, config.workspace_dir, &onboard.ProjectContext{}, null);
     }
 
     health.markComponentOk("daemon");
