@@ -1,5 +1,36 @@
 const std = @import("std");
 
+// ── Credential expansion utilities ─────────────────────────────
+
+/// Expand a `$VAR` or `${VAR}` reference to its environment variable value.
+/// Returns the original string unchanged if it doesn't start with `$` or the
+/// variable is not set. When expansion occurs, the result is allocated via
+/// `allocator` (caller or arena must manage lifetime).
+pub fn expandEnvValue(allocator: std.mem.Allocator, value: []const u8) []const u8 {
+    if (value.len < 2 or value[0] != '$') return value;
+
+    // Extract the variable name from $VAR or ${VAR}
+    const var_name = if (value[1] == '{')
+        // ${VAR_NAME} format — must end with '}'
+        if (value.len > 3 and value[value.len - 1] == '}')
+            value[2 .. value.len - 1]
+        else
+            return value
+    else
+        // $VAR_NAME format
+        value[1..];
+
+    if (var_name.len == 0) return value;
+
+    return std.process.getEnvVarOwned(allocator, var_name) catch value;
+}
+
+/// Convenience: expand an optional credential value, returning null if null.
+pub fn expandOptEnvValue(allocator: std.mem.Allocator, value: ?[]const u8) ?[]const u8 {
+    if (value) |v| return expandEnvValue(allocator, v);
+    return null;
+}
+
 /// Default context token budget used by agent compaction/context management.
 /// Runtime fallback (`DEFAULT_CONTEXT_TOKENS`).
 pub const DEFAULT_AGENT_TOKEN_LIMIT: u64 = 200_000;

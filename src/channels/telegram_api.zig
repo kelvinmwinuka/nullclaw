@@ -32,6 +32,9 @@ pub const Client = struct {
     pub fn getMeOk(self: Client) bool {
         const resp = self.getMe(self.allocator) catch return false;
         defer self.allocator.free(resp);
+        // Treat 429 (rate-limited) as transient — the bot is still functional,
+        // restarting the channel would only make things worse.
+        if (std.mem.indexOf(u8, resp, "\"error_code\":429") != null) return true;
         return std.mem.indexOf(u8, resp, "\"ok\":true") != null;
     }
 
@@ -276,6 +279,21 @@ pub fn appendRawReplyMarkup(body: *std.ArrayListUnmanaged(u8), allocator: std.me
 pub fn responseHasTelegramError(resp: []const u8) bool {
     return std.mem.indexOf(u8, resp, "\"error_code\"") != null or
         std.mem.indexOf(u8, resp, "\"ok\":false") != null;
+}
+
+/// Extract the `retry_after` value (seconds) from a Telegram 429 response.
+/// Response format: `{"ok":false,...,"parameters":{"retry_after":5}}`
+/// Returns null if the field is not found or not parseable.
+pub fn parseRetryAfter(resp: []const u8) ?u32 {
+    const needle = "\"retry_after\":";
+    const pos = std.mem.indexOf(u8, resp, needle) orelse return null;
+    const start = pos + needle.len;
+    if (start >= resp.len) return null;
+    // Find end of the integer value (next non-digit character)
+    var end = start;
+    while (end < resp.len and resp[end] >= '0' and resp[end] <= '9') : (end += 1) {}
+    if (end == start) return null;
+    return std.fmt.parseInt(u32, resp[start..end], 10) catch null;
 }
 
 pub fn parseSentMessageMeta(allocator: std.mem.Allocator, resp: []const u8) ?SentMessageMeta {

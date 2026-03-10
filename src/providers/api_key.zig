@@ -129,7 +129,16 @@ pub fn resolveApiKeyFromConfig(
 ) !?[]u8 {
     for (providers) |e| {
         if (std.mem.eql(u8, e.name, provider_name)) {
-            if (e.api_key) |k| return try allocator.dupe(u8, k);
+            if (e.api_key) |k| {
+                // Lazily expand $VAR references before duping.
+                const expanded = config_mod.expandEnvValue(allocator, k);
+                const is_expanded = expanded.ptr != k.ptr;
+                if (is_expanded) {
+                    // expandEnvValue already allocated via `allocator` — return directly
+                    return @constCast(expanded);
+                }
+                return try allocator.dupe(u8, k);
+            }
         }
     }
     return resolveApiKey(allocator, provider_name, null);

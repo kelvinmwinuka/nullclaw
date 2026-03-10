@@ -487,7 +487,7 @@ pub const TelegramChannel = struct {
     pub fn initFromConfig(allocator: std.mem.Allocator, cfg: config_types.TelegramConfig) TelegramChannel {
         var ch = init(
             allocator,
-            cfg.bot_token,
+            config_types.expandEnvValue(allocator, cfg.bot_token),
             cfg.allow_from,
             cfg.group_allow_from,
             cfg.group_policy,
@@ -2207,6 +2207,18 @@ pub const TelegramChannel = struct {
         defer self.allocator.free(resp);
 
         if (telegram_api.responseHasTelegramError(resp)) {
+            // On 429 (rate-limited), wait for retry_after and retry once.
+            if (std.mem.indexOf(u8, resp, "\"error_code\":429") != null) {
+                const wait_s = telegram_api.parseRetryAfter(resp) orelse 3;
+                log.info("sendMessageDraft rate-limited, waiting {d}s", .{wait_s});
+                std.Thread.sleep(@as(u64, @intCast(wait_s)) * std.time.ns_per_s);
+                const retry_resp = self.api().sendMessageDraft(self.allocator, body.items) catch return;
+                defer self.allocator.free(retry_resp);
+                if (telegram_api.responseHasTelegramError(retry_resp)) {
+                    log.warn("sendMessageDraft retry failed: {s}", .{retry_resp[0..@min(retry_resp.len, 256)]});
+                }
+                return;
+            }
             log.warn("sendMessageDraft API error: {s}", .{resp[0..@min(resp.len, 256)]});
         }
     }

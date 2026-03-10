@@ -38,9 +38,9 @@ pub const WhatsAppChannel = struct {
     pub fn initFromConfig(allocator: std.mem.Allocator, cfg: config_types.WhatsAppConfig) WhatsAppChannel {
         return init(
             allocator,
-            cfg.access_token,
+            config_types.expandEnvValue(allocator, cfg.access_token),
             cfg.phone_number_id,
-            cfg.verify_token,
+            config_types.expandEnvValue(allocator, cfg.verify_token),
             cfg.allow_from,
             cfg.group_allow_from,
             cfg.group_policy,

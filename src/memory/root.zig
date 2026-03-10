@@ -928,8 +928,8 @@ pub fn initRuntime(
                 break :vec_plane;
             }
             const qdrant = store_qdrant.QdrantVectorStore.init(allocator, .{
-                .url = config.search.store.qdrant_url,
-                .api_key = if (config.search.store.qdrant_api_key.len > 0) config.search.store.qdrant_api_key else null,
+                .url = config_types.expandEnvValue(allocator, config.search.store.qdrant_url),
+                .api_key = if (config.search.store.qdrant_api_key.len > 0) config_types.expandEnvValue(allocator, config.search.store.qdrant_api_key) else null,
                 .collection_name = config.search.store.qdrant_collection,
                 .dimensions = config.search.dimensions,
             }) catch |err| {
@@ -942,7 +942,7 @@ pub fn initRuntime(
             // pgvector via PostgreSQL
             if (build_options.enable_postgres) {
                 const pg_url = if (config.postgres.url.len > 0)
-                    config.postgres.url
+                    config_types.expandEnvValue(allocator, config.postgres.url)
                 else {
                     log.warn("vector store kind 'pgvector' requires postgres.url to be set", .{});
                     break :vec_plane;

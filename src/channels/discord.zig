@@ -76,9 +76,10 @@ pub const DiscordChannel = struct {
 
     /// Initialize from a full DiscordConfig, passing all fields.
     pub fn initFromConfig(allocator: std.mem.Allocator, cfg: @import("../config_types.zig").DiscordConfig) DiscordChannel {
+        const config_types = @import("../config_types.zig");
         return .{
             .allocator = allocator,
-            .token = cfg.token,
+            .token = config_types.expandEnvValue(allocator, cfg.token),
             .guild_id = cfg.guild_id,
             .allow_bots = cfg.allow_bots,
             .account_id = cfg.account_id,

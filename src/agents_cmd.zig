@@ -120,7 +120,7 @@ fn runAdd(allocator: std.mem.Allocator, out: *std.Io.Writer, args: []const [:0]c
     try out.print("  -> {s}\n\n", .{provider.label});
 
     // ── Step 3: API key ──
-    try out.print("  Step 3/6: API key (Enter to use env ${s}): ", .{provider.env_var});
+    try out.print("  Step 3/6: API key [${s} or raw key, Enter to skip]: ", .{provider.env_var});
     var api_key_buf: [512]u8 = undefined;
     const api_key_input = onboard.prompt(out, &api_key_buf, "", "") orelse {
         try out.writeAll("\n  Aborted.\n");
@@ -182,7 +182,7 @@ fn runAdd(allocator: std.mem.Allocator, out: *std.Io.Writer, args: []const [:0]c
 
     if (tg_input.len > 0 and (tg_input[0] == 'y' or tg_input[0] == 'Y')) {
         var token_buf: [512]u8 = undefined;
-        try out.writeAll("  Telegram bot token (required): ");
+        try out.writeAll("  Telegram bot token [$TELEGRAM_BOT_TOKEN or raw token]: ");
         const tg_token = onboard.prompt(out, &token_buf, "", "") orelse {
             try out.writeAll("\n  Aborted.\n");
             try out.flush();

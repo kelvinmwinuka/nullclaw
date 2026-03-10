@@ -37,7 +37,7 @@ pub const ApiMemory = struct {
     pub fn init(allocator: Allocator, config: config_types.MemoryApiConfig) !Self {
         // Build base_url = url + namespace
         // Strip trailing slashes; ensure namespace starts with /
-        var url = config.url;
+        var url = config_types.expandEnvValue(allocator, config.url);
         if (url.len > 0 and url[url.len - 1] == '/') {
             url = url[0 .. url.len - 1];
         }
@@ -56,8 +56,9 @@ pub const ApiMemory = struct {
         } else try allocator.dupe(u8, url);
         errdefer allocator.free(base_url);
 
-        const api_key: ?[]const u8 = if (config.api_key.len > 0)
-            try allocator.dupe(u8, config.api_key)
+        const expanded_api_key = config_types.expandEnvValue(allocator, config.api_key);
+        const api_key: ?[]const u8 = if (expanded_api_key.len > 0)
+            try allocator.dupe(u8, expanded_api_key)
         else
             null;
 

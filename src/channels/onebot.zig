@@ -199,7 +199,9 @@ pub const OneBotChannel = struct {
     }
 
     pub fn initFromConfig(allocator: std.mem.Allocator, cfg: config_types.OneBotConfig) OneBotChannel {
-        return init(allocator, cfg);
+        var expanded_cfg = cfg;
+        expanded_cfg.access_token = config_types.expandOptEnvValue(allocator, cfg.access_token);
+        return init(allocator, expanded_cfg);
     }
 
     pub fn channelName(_: *OneBotChannel) []const u8 {

@@ -1,6 +1,6 @@
 const std = @import("std");
 
-pub const DRAFT_FLUSH_MIN_DELTA_BYTES: usize = 16;
+pub const DRAFT_FLUSH_MIN_DELTA_BYTES: usize = 150;
 pub const DRAFT_FLUSH_MIN_INTERVAL_MS: i64 = 200;
 
 const DRAFT_TRIM_BYTES = " \t\r\n";
@@ -50,7 +50,7 @@ fn flushIntervalElapsed(state: *const DraftState, now_ms: i64) bool {
 }
 
 fn shouldFlushDraft(state: *const DraftState, now_ms: i64) bool {
-    return flushDeltaReached(state) or flushIntervalElapsed(state, now_ms);
+    return flushDeltaReached(state) and flushIntervalElapsed(state, now_ms);
 }
 
 fn snapshotDraftText(allocator: std.mem.Allocator, state: *const DraftState) ![]u8 {
@@ -128,7 +128,9 @@ test "appendDraftChunk flushes visible content after interval" {
     var draft: DraftState = .{ .draft_id = 3 };
     defer draft.deinit(std.testing.allocator);
 
-    const flush = (try appendDraftChunk(std.testing.allocator, &draft, "hello", DRAFT_FLUSH_MIN_INTERVAL_MS + 1)) orelse
+    // Must exceed BOTH byte delta (150) AND time interval (200ms) to flush
+    const chunk = "ab" ** 80; // 160 bytes, exceeds DRAFT_FLUSH_MIN_DELTA_BYTES
+    const flush = (try appendDraftChunk(std.testing.allocator, &draft, chunk, DRAFT_FLUSH_MIN_INTERVAL_MS + 1)) orelse
         return error.TestUnexpectedResult;
     defer {
         var tmp = flush;
@@ -136,6 +138,6 @@ test "appendDraftChunk flushes visible content after interval" {
     }
 
     try std.testing.expectEqual(@as(u64, 3), flush.draft_id);
-    try std.testing.expectEqualStrings("hello", flush.text);
-    try std.testing.expectEqual(@as(usize, 5), draft.last_flush_len);
+    try std.testing.expectEqualStrings(chunk, flush.text);
+    try std.testing.expectEqual(@as(usize, 160), draft.last_flush_len);
 }

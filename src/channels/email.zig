@@ -14,7 +14,9 @@ pub const EmailChannel = struct {
     }
 
     pub fn initFromConfig(allocator: std.mem.Allocator, cfg: config_types.EmailConfig) EmailChannel {
-        return init(allocator, cfg);
+        var expanded_cfg = cfg;
+        expanded_cfg.password = config_types.expandEnvValue(allocator, cfg.password);
+        return init(allocator, expanded_cfg);
     }
 
     pub fn deinit(self: *EmailChannel) void {

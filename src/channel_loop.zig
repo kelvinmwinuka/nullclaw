@@ -1,11 +1,12 @@
 //! Channel Loop — extracted polling loops for daemon-supervised channels.
 //!
-//! Contains `ChannelRuntime` (shared dependencies for message processing)
-//! and `runTelegramLoop` (the polling thread function spawned by the
-//! daemon supervisor).
+//! Contains `AgentRuntime` (per-agent isolated runtime), `ChannelRuntime`
+//! (multi-agent router), and `runTelegramLoop` (the polling thread function
+//! spawned by the daemon supervisor).
 
 const std = @import("std");
 const Config = @import("config.zig").Config;
+const config_types = @import("config_types.zig");
 const telegram = @import("channels/telegram.zig");
 const session_mod = @import("session.zig");
 const ConversationContext = @import("agent/prompt.zig").ConversationContext;
@@ -67,8 +68,11 @@ fn processTelegramMessage(
     tg_ptr.startTyping(typing_target) catch {};
     defer tg_ptr.stopTyping(typing_target) catch {};
 
+    // Resolve the correct per-agent runtime for this session
+    const agent_rt = runtime.resolveAgentRuntime(session_key);
+
     // Set ScheduleTool context for delivery
-    setScheduleToolContext(runtime.tools, sender);
+    setScheduleToolContext(agent_rt.tools, sender);
 
     // Build conversation context for Telegram
     const conversation_context: ?ConversationContext = .{
@@ -80,8 +84,8 @@ fn processTelegramMessage(
     var stream_ctx = telegram.TelegramChannel.StreamCtx{ .tg_ptr = tg_ptr, .chat_id = sender };
     const sink = tg_ptr.makeSink(&stream_ctx);
 
-    const reply = runtime.session_mgr.processMessageStreaming(session_key, content, conversation_context, sink) catch |err| {
-        log.err("Agent error: {}", .{err});
+    const reply = agent_rt.session_mgr.processMessageStreaming(session_key, content, conversation_context, sink) catch |err| {
+        log.err("[{s}] Agent error: {}", .{ agent_rt.agent_id, err });
         const err_msg: []const u8 = switch (err) {
             error.CurlFailed, error.CurlReadError, error.CurlWaitError, error.CurlWriteError => "Network error. Please try again.",
             error.ProviderDoesNotSupportVision => "The current provider does not support image input. Switch to a vision-capable provider or remove [IMAGE:] attachments.",
@@ -93,7 +97,7 @@ fn processTelegramMessage(
         if (sink != null) {
             tg_ptr.channel().sendEvent(sender, "", &.{}, .final) catch {};
         }
-        tg_ptr.sendMessageWithReply(sender, err_msg, reply_to_id) catch |send_err| log.err("failed to send error reply: {}", .{send_err});
+        tg_ptr.sendMessageWithReply(sender, err_msg, reply_to_id) catch |send_err| log.err("[{s}] failed to send error reply: {}", .{ agent_rt.agent_id, send_err });
         return;
     };
     defer allocator.free(reply);
@@ -102,17 +106,17 @@ fn processTelegramMessage(
         if (sink != null) {
             tg_ptr.channel().sendEvent(sender, "", &.{}, .final) catch {};
         }
-        log.info("Smart reply: skipping non-essential message", .{});
+        log.info("[{s}] Smart reply: skipping non-essential message", .{agent_rt.agent_id});
         return;
     }
 
     if (sink != null) {
         tg_ptr.channel().sendEvent(sender, "", &.{}, .final) catch |err| {
-            log.warn("Draft cleanup error: {}", .{err});
+            log.warn("[{s}] Draft cleanup error: {}", .{ agent_rt.agent_id, err });
         };
     }
     tg_ptr.sendAssistantMessageWithReply(sender, message_sender_id, is_group, reply, reply_to_id) catch |err| {
-        log.warn("Send error: {}", .{err});
+        log.warn("[{s}] Send error: {}", .{ agent_rt.agent_id, err });
     };
 }
 
@@ -338,12 +342,17 @@ pub const TelegramLoopState = struct {
 pub const ProviderHolder = providers.ProviderHolder;
 
 // ════════════════════════════════════════════════════════════════════════════
-// ChannelRuntime — container for polling-thread dependencies
+// ════════════════════════════════════════════════════════════════════════════
+// AgentRuntime — per-agent isolated runtime with own provider, tools, sessions
 // ════════════════════════════════════════════════════════════════════════════
 
-pub const ChannelRuntime = struct {
+/// A complete per-agent runtime stack. Each named agent gets its own
+/// provider bundle, bootstrap provider, tools, session manager, memory,
+/// and security policy — all initialized with the correct per-agent
+/// workspace_dir, API key, and model from the start.
+pub const AgentRuntime = struct {
     allocator: std.mem.Allocator,
-    config: *const Config,
+    agent_id: []const u8,
     session_mgr: session_mod.SessionManager,
     provider_bundle: provider_runtime.RuntimeProviderBundle,
     tools: []const tools_mod.Tool,
@@ -353,24 +362,52 @@ pub const ChannelRuntime = struct {
     subagent_manager: ?*subagent_mod.SubagentManager,
     policy_tracker: *security.RateTracker,
     security_policy: *security.SecurityPolicy,
+    owns_agent_id: bool,
 
-    /// Initialize the runtime from config — mirrors main.zig:702-786 setup.
-    pub fn init(allocator: std.mem.Allocator, config: *const Config) !*ChannelRuntime {
-        var runtime_provider = try provider_runtime.RuntimeProviderBundle.init(allocator, config);
+    /// Initialize a per-agent runtime. If `agent_cfg` is null, creates a
+    /// default runtime using the global config values.
+    pub fn init(
+        allocator: std.mem.Allocator,
+        config: *const Config,
+        agent_cfg: ?*const config_types.NamedAgentConfig,
+        mcp_tools: ?[]const tools_mod.Tool,
+    ) !*AgentRuntime {
+        // Determine per-agent overrides or fall back to global config.
+        const workspace_dir = if (agent_cfg) |ac| ac.workspace_dir orelse config.workspace_dir else config.workspace_dir;
+        const agent_id = if (agent_cfg) |ac| ac.name else "default";
+
+        // Build a synthetic config overlay for the provider bundle.
+        // We need the provider bundle to use the agent's provider + API key.
+        var agent_config_overlay = config.*;
+        if (agent_cfg) |ac| {
+            agent_config_overlay.default_provider = ac.provider;
+            agent_config_overlay.default_model = ac.model;
+            // Prepend per-agent API key to providers list.
+            if (ac.api_key) |key| {
+                const entries = try allocator.alloc(config_types.ProviderEntry, 1 + config.providers.len);
+                entries[0] = .{ .name = ac.provider, .api_key = key };
+                @memcpy(entries[1..], config.providers);
+                agent_config_overlay.providers = entries;
+            }
+            if (ac.temperature) |temp| {
+                agent_config_overlay.default_temperature = temp;
+            }
+        }
+        // Note: if we allocated an overlay providers slice, clean it up on error.
+        const owns_providers_overlay = agent_cfg != null and (if (agent_cfg) |ac| ac.api_key != null else false);
+        errdefer if (owns_providers_overlay) allocator.free(agent_config_overlay.providers);
+
+        agent_config_overlay.workspace_dir = workspace_dir;
+
+        var runtime_provider = try provider_runtime.RuntimeProviderBundle.init(allocator, &agent_config_overlay);
         errdefer runtime_provider.deinit();
+
+        // Free the overlay providers slice now that the bundle has been created
+        // (the bundle copies what it needs internally).
+        if (owns_providers_overlay) allocator.free(agent_config_overlay.providers);
 
         const provider_i = runtime_provider.provider();
         const resolved_key = runtime_provider.primaryApiKey();
-
-        // MCP tools
-        const mcp_tools: ?[]const tools_mod.Tool = if (config.mcp_servers.len > 0)
-            mcp.initMcpTools(allocator, config.mcp_servers) catch |err| blk: {
-                log.warn("MCP init failed: {}", .{err});
-                break :blk null;
-            }
-        else
-            null;
-        defer if (mcp_tools) |mt| allocator.free(mt);
 
         const subagent_manager = allocator.create(subagent_mod.SubagentManager) catch null;
         errdefer if (subagent_manager) |mgr| allocator.destroy(mgr);
@@ -382,7 +419,7 @@ pub const ChannelRuntime = struct {
             }
         }
 
-        // Security policy (same behavior as direct channel loops in main.zig).
+        // Security policy
         const policy_tracker = try allocator.create(security.RateTracker);
         errdefer allocator.destroy(policy_tracker);
         policy_tracker.* = security.RateTracker.init(allocator, config.autonomy.max_actions_per_hour);
@@ -392,7 +429,7 @@ pub const ChannelRuntime = struct {
         errdefer allocator.destroy(security_policy);
         security_policy.* = .{
             .autonomy = config.autonomy.level,
-            .workspace_dir = config.workspace_dir,
+            .workspace_dir = workspace_dir,
             .workspace_only = config.autonomy.workspace_only,
             .allowed_commands = security.resolveAllowedCommands(config.autonomy.level, config.autonomy.allowed_commands),
             .max_actions_per_hour = config.autonomy.max_actions_per_hour,
@@ -402,21 +439,22 @@ pub const ChannelRuntime = struct {
             .tracker = policy_tracker,
         };
 
-        // Optional memory backend
-        var mem_rt = memory_mod.initRuntime(allocator, &config.memory, config.workspace_dir);
+        // Optional memory backend — uses per-agent workspace
+        var mem_rt = memory_mod.initRuntime(allocator, &config.memory, workspace_dir);
         errdefer if (mem_rt) |*rt| rt.deinit();
         const mem_opt: ?memory_mod.Memory = if (mem_rt) |rt| rt.memory else null;
 
+        // Bootstrap provider — uses per-agent workspace
         const bootstrap_provider: ?bootstrap_mod.BootstrapProvider = bootstrap_mod.createProvider(
             allocator,
             config.memory.backend,
             mem_opt,
-            config.workspace_dir,
+            workspace_dir,
         ) catch null;
         errdefer if (bootstrap_provider) |bp| bp.deinit();
 
-        // Tools
-        const tools = tools_mod.allTools(allocator, config.workspace_dir, .{
+        // Tools — uses per-agent workspace and bootstrap
+        const tools = tools_mod.allTools(allocator, workspace_dir, .{
             .http_enabled = config.http_request.enabled,
             .http_allowed_domains = config.http_request.allowed_domains,
             .http_max_response_size = config.http_request.max_response_size,
@@ -444,15 +482,21 @@ pub const ChannelRuntime = struct {
         noop_obs.* = .{};
         const obs = noop_obs.observer();
 
-        // Session manager
+        // Session manager — uses per-agent config overlay for correct model/provider defaults
         var session_mgr = session_mod.SessionManager.init(allocator, config, provider_i, tools, mem_opt, obs, if (mem_rt) |rt| rt.session_store else null, if (mem_rt) |*rt| rt.response_cache else null);
         session_mgr.policy = security_policy;
+        session_mgr.agent_config_override = agent_cfg;
+        session_mgr.agent_name = agent_id;
+
+        // Copy agent_id for stable reference
+        const owned_id = try allocator.dupe(u8, agent_id);
+        errdefer allocator.free(owned_id);
 
         // Self — heap-allocated so pointers remain stable
-        const self = try allocator.create(ChannelRuntime);
+        const self = try allocator.create(AgentRuntime);
         self.* = .{
             .allocator = allocator,
-            .config = config,
+            .agent_id = owned_id,
             .session_mgr = session_mgr,
             .provider_bundle = runtime_provider,
             .tools = tools,
@@ -462,10 +506,10 @@ pub const ChannelRuntime = struct {
             .subagent_manager = subagent_manager,
             .policy_tracker = policy_tracker,
             .security_policy = security_policy,
+            .owns_agent_id = true,
         };
         // Wire MemoryRuntime pointer into SessionManager for /doctor diagnostics
         // and into memory tools for retrieval pipeline + vector sync.
-        // self is heap-allocated so the pointer is stable.
         if (self.mem_rt) |*rt| {
             self.session_mgr.mem_rt = rt;
             tools_mod.bindMemoryRuntime(tools, rt);
@@ -473,7 +517,7 @@ pub const ChannelRuntime = struct {
         return self;
     }
 
-    pub fn deinit(self: *ChannelRuntime) void {
+    pub fn deinit(self: *AgentRuntime) void {
         const alloc = self.allocator;
         self.session_mgr.deinit();
         if (self.tools.len > 0) tools_mod.deinitTools(alloc, self.tools);
@@ -488,6 +532,94 @@ pub const ChannelRuntime = struct {
         alloc.destroy(self.security_policy);
         alloc.destroy(self.policy_tracker);
         alloc.destroy(self.noop_obs);
+        if (self.owns_agent_id) alloc.free(@constCast(self.agent_id));
+        alloc.destroy(self);
+    }
+};
+
+// ════════════════════════════════════════════════════════════════════════════
+// ChannelRuntime — container for polling-thread dependencies
+// ════════════════════════════════════════════════════════════════════════════
+
+pub const ChannelRuntime = struct {
+    allocator: std.mem.Allocator,
+    config: *const Config,
+    /// Default runtime used when no per-agent match is found.
+    default_runtime: *AgentRuntime,
+    /// Per-agent runtimes indexed by agent name.
+    agent_runtimes: std.StringHashMapUnmanaged(*AgentRuntime),
+
+    /// Initialize the runtime from config. Creates a per-agent AgentRuntime
+    /// for each named agent in config.agents, plus a default runtime for
+    /// sessions without an agent prefix.
+    pub fn init(allocator: std.mem.Allocator, config: *const Config) !*ChannelRuntime {
+        // MCP tools (shared across agents — read-only tool descriptors)
+        const mcp_tools: ?[]const tools_mod.Tool = if (config.mcp_servers.len > 0)
+            mcp.initMcpTools(allocator, config.mcp_servers) catch |err| blk: {
+                log.warn("MCP init failed: {}", .{err});
+                break :blk null;
+            }
+        else
+            null;
+        defer if (mcp_tools) |mt| allocator.free(mt);
+
+        // Create per-agent runtimes
+        var agent_runtimes: std.StringHashMapUnmanaged(*AgentRuntime) = .{};
+        errdefer {
+            var it = agent_runtimes.iterator();
+            while (it.next()) |entry| {
+                entry.value_ptr.*.deinit();
+            }
+            agent_runtimes.deinit(allocator);
+        }
+
+        for (config.agents) |*agent_cfg| {
+            const agent_rt = try AgentRuntime.init(allocator, config, agent_cfg, mcp_tools);
+            errdefer agent_rt.deinit();
+            try agent_runtimes.put(allocator, agent_rt.agent_id, agent_rt);
+        }
+
+        // Default runtime (uses global config, no agent override)
+        const default_runtime = try AgentRuntime.init(allocator, config, null, mcp_tools);
+        errdefer default_runtime.deinit();
+
+        // Self — heap-allocated so pointers remain stable
+        const self = try allocator.create(ChannelRuntime);
+        self.* = .{
+            .allocator = allocator,
+            .config = config,
+            .default_runtime = default_runtime,
+            .agent_runtimes = agent_runtimes,
+        };
+        return self;
+    }
+
+    /// Resolve the correct AgentRuntime for a given session key.
+    /// Extracts agent_id from "agent:{id}:..." format and looks up
+    /// the per-agent runtime. Falls back to the default runtime.
+    pub fn resolveAgentRuntime(self: *ChannelRuntime, session_key: []const u8) *AgentRuntime {
+        if (session_mod.extractAgentId(session_key)) |agent_id| {
+            if (self.agent_runtimes.get(agent_id)) |rt| return rt;
+        }
+        return self.default_runtime;
+    }
+
+    // Legacy accessors for backward compatibility with code that accesses
+    // session_mgr/tools/security_policy directly on ChannelRuntime.
+    // These delegate to the default runtime.
+
+    pub fn sessionMgr(self: *ChannelRuntime) *session_mod.SessionManager {
+        return &self.default_runtime.session_mgr;
+    }
+
+    pub fn deinit(self: *ChannelRuntime) void {
+        const alloc = self.allocator;
+        var it = self.agent_runtimes.iterator();
+        while (it.next()) |entry| {
+            entry.value_ptr.*.deinit();
+        }
+        self.agent_runtimes.deinit(alloc);
+        self.default_runtime.deinit();
         alloc.destroy(self);
     }
 };
@@ -619,7 +751,8 @@ pub fn runTelegramLoop(
                 var handled_in_worker = false;
                 parallel_attempt: {
                     if (control_plane.isStopLikeCommand(msg.content) and active_worker_threads.get(session_key) != null) {
-                        var interrupt = runtime.session_mgr.requestTurnInterrupt(session_key);
+                        const agent_rt = runtime.resolveAgentRuntime(session_key);
+                        var interrupt = agent_rt.session_mgr.requestTurnInterrupt(session_key);
                         defer interrupt.deinit(allocator);
                         var dynamic_notice: ?[]u8 = null;
                         defer if (dynamic_notice) |msg_alloc| allocator.free(msg_alloc);
@@ -787,11 +920,15 @@ pub fn runTelegramLoop(
             );
         }
 
-        // Periodic session eviction
+        // Periodic session eviction (across all agent runtimes)
         evict_counter += 1;
         if (evict_counter >= 100) {
             evict_counter = 0;
-            _ = runtime.session_mgr.evictIdle(config.agent.session_idle_timeout_secs);
+            _ = runtime.default_runtime.session_mgr.evictIdle(config.agent.session_idle_timeout_secs);
+            var ari = runtime.agent_runtimes.iterator();
+            while (ari.next()) |entry| {
+                _ = entry.value_ptr.*.session_mgr.evictIdle(config.agent.session_idle_timeout_secs);
+            }
         }
 
         health.markComponentOk("telegram");
@@ -880,6 +1017,9 @@ pub fn runSignalLoop(
             if (typing_target) |target| sg_ptr.startTyping(target) catch {};
             defer if (typing_target) |target| sg_ptr.stopTyping(target) catch {};
 
+            // Resolve the correct per-agent runtime for this session
+            const agent_rt = runtime.resolveAgentRuntime(session_key);
+
             // Build conversation context for Signal
             const conversation_context: ?ConversationContext = .{
                 .channel = "signal",
@@ -889,8 +1029,8 @@ pub fn runSignalLoop(
                 .is_group = msg.is_group,
             };
 
-            const reply = runtime.session_mgr.processMessage(session_key, msg.content, conversation_context) catch |err| {
-                log.err("Signal agent error: {}", .{err});
+            const reply = agent_rt.session_mgr.processMessage(session_key, msg.content, conversation_context) catch |err| {
+                log.err("[{s}] Signal agent error: {}", .{ agent_rt.agent_id, err });
                 const err_msg: []const u8 = switch (err) {
                     error.CurlFailed, error.CurlReadError, error.CurlWaitError, error.CurlWriteError => "Network error. Please try again.",
                     error.ProviderDoesNotSupportVision => "The current provider does not support image input.",
@@ -900,7 +1040,7 @@ pub fn runSignalLoop(
                     else => "An error occurred. Try again.",
                 };
                 if (msg.reply_target) |target| {
-                    sg_ptr.sendMessage(target, err_msg, &.{}) catch |send_err| log.err("failed to send signal error reply: {}", .{send_err});
+                    sg_ptr.sendMessage(target, err_msg, &.{}) catch |send_err| log.err("[{s}] failed to send signal error reply: {}", .{ agent_rt.agent_id, send_err });
                 }
                 continue;
             };
@@ -909,7 +1049,7 @@ pub fn runSignalLoop(
             // Reply on Signal
             if (msg.reply_target) |target| {
                 sg_ptr.sendMessage(target, reply, &.{}) catch |err| {
-                    log.warn("Signal send error: {}", .{err});
+                    log.warn("[{s}] Signal send error: {}", .{ agent_rt.agent_id, err });
                 };
             }
         }
@@ -921,11 +1061,15 @@ pub fn runSignalLoop(
             allocator.free(messages);
         }
 
-        // Periodic session eviction
+        // Periodic session eviction (across all agent runtimes)
         evict_counter += 1;
         if (evict_counter >= 100) {
             evict_counter = 0;
-            _ = runtime.session_mgr.evictIdle(config.agent.session_idle_timeout_secs);
+            _ = runtime.default_runtime.session_mgr.evictIdle(config.agent.session_idle_timeout_secs);
+            var ari = runtime.agent_runtimes.iterator();
+            while (ari.next()) |entry| {
+                _ = entry.value_ptr.*.session_mgr.evictIdle(config.agent.session_idle_timeout_secs);
+            }
         }
 
         health.markComponentOk("signal");
@@ -1090,8 +1234,11 @@ pub fn runMatrixLoop(
             mx_ptr.startTyping(typing_target) catch {};
             defer mx_ptr.stopTyping(typing_target) catch {};
 
-            const reply = runtime.session_mgr.processMessage(session_key, msg.content, null) catch |err| {
-                log.err("Matrix agent error: {}", .{err});
+            // Resolve the correct per-agent runtime for this session
+            const agent_rt = runtime.resolveAgentRuntime(session_key);
+
+            const reply = agent_rt.session_mgr.processMessage(session_key, msg.content, null) catch |err| {
+                log.err("[{s}] Matrix agent error: {}", .{ agent_rt.agent_id, err });
                 const err_msg: []const u8 = switch (err) {
                     error.CurlFailed, error.CurlReadError, error.CurlWaitError, error.CurlWriteError => "Network error. Please try again.",
                     error.ProviderDoesNotSupportVision => "The current provider does not support image input.",
@@ -1100,13 +1247,13 @@ pub fn runMatrixLoop(
                     error.OutOfMemory => "Out of memory.",
                     else => "An error occurred. Try again.",
                 };
-                mx_ptr.sendMessage(typing_target, err_msg) catch |send_err| log.err("failed to send matrix error reply: {}", .{send_err});
+                mx_ptr.sendMessage(typing_target, err_msg) catch |send_err| log.err("[{s}] failed to send matrix error reply: {}", .{ agent_rt.agent_id, send_err });
                 continue;
             };
             defer allocator.free(reply);
 
             mx_ptr.sendMessage(typing_target, reply) catch |err| {
-                log.warn("Matrix send error: {}", .{err});
+                log.warn("[{s}] Matrix send error: {}", .{ agent_rt.agent_id, err });
             };
         }
 
@@ -1120,7 +1267,11 @@ pub fn runMatrixLoop(
         evict_counter += 1;
         if (evict_counter >= 100) {
             evict_counter = 0;
-            _ = runtime.session_mgr.evictIdle(config.agent.session_idle_timeout_secs);
+            _ = runtime.default_runtime.session_mgr.evictIdle(config.agent.session_idle_timeout_secs);
+            var ari = runtime.agent_runtimes.iterator();
+            while (ari.next()) |entry| {
+                _ = entry.value_ptr.*.session_mgr.evictIdle(config.agent.session_idle_timeout_secs);
+            }
         }
 
         health.markComponentOk("matrix");
@@ -1213,17 +1364,19 @@ test "channel runtime wires security policy into session manager and shell tool"
     var runtime = try ChannelRuntime.init(allocator, &cfg);
     defer runtime.deinit();
 
-    try std.testing.expect(runtime.session_mgr.policy != null);
-    try std.testing.expect(runtime.session_mgr.policy.? == runtime.security_policy);
+    // Access default runtime's session manager and tools
+    const default_rt = runtime.default_runtime;
+    try std.testing.expect(default_rt.session_mgr.policy != null);
+    try std.testing.expect(default_rt.session_mgr.policy.? == default_rt.security_policy);
 
     var found_shell = false;
-    for (runtime.tools) |tool| {
+    for (default_rt.tools) |tool| {
         if (!std.mem.eql(u8, tool.name(), "shell")) continue;
         found_shell = true;
 
         const shell_tool: *tools_mod.shell.ShellTool = @ptrCast(@alignCast(tool.ptr));
         try std.testing.expect(shell_tool.policy != null);
-        try std.testing.expect(shell_tool.policy.? == runtime.security_policy);
+        try std.testing.expect(shell_tool.policy.? == default_rt.security_policy);
         try std.testing.expectEqual(@as(usize, 1), shell_tool.allowed_paths.len);
         try std.testing.expectEqualStrings(workspace, shell_tool.allowed_paths[0]);
         break;

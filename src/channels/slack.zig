@@ -114,15 +114,15 @@ pub const SlackChannel = struct {
         };
         var ch = initWithPolicy(
             allocator,
-            cfg.bot_token,
-            cfg.app_token,
+            config_types.expandEnvValue(allocator, cfg.bot_token),
+            config_types.expandOptEnvValue(allocator, cfg.app_token),
             cfg.channel_id,
             cfg.allow_from,
             policy,
         );
         ch.account_id = cfg.account_id;
         ch.mode = cfg.mode;
-        ch.signing_secret = cfg.signing_secret;
+        ch.signing_secret = config_types.expandOptEnvValue(allocator, cfg.signing_secret);
         ch.webhook_path = normalizeWebhookPath(cfg.webhook_path);
         ch.reply_to_mode = cfg.reply_to_mode;
         return ch;

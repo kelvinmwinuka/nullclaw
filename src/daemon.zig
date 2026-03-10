@@ -733,7 +733,7 @@ fn inboundDispatcherThread(
             }
         }
 
-        const reply = runtime.session_mgr.processMessageStreaming(
+        const reply = runtime.resolveAgentRuntime(session_key).session_mgr.processMessageStreaming(
             session_key,
             msg.content,
             null,
@@ -778,11 +778,15 @@ fn inboundDispatcherThread(
         state.markRunning("inbound_dispatcher");
         health.markComponentOk("inbound_dispatcher");
 
-        // Periodic session eviction for bus-based channels
+        // Periodic session eviction for bus-based channels (across all agent runtimes)
         evict_counter += 1;
         if (evict_counter >= 100) {
             evict_counter = 0;
-            _ = runtime.session_mgr.evictIdle(runtime.config.agent.session_idle_timeout_secs);
+            _ = runtime.default_runtime.session_mgr.evictIdle(runtime.config.agent.session_idle_timeout_secs);
+            var ari = runtime.agent_runtimes.iterator();
+            while (ari.next()) |entry| {
+                _ = entry.value_ptr.*.session_mgr.evictIdle(runtime.config.agent.session_idle_timeout_secs);
+            }
         }
     }
 }
@@ -794,7 +798,19 @@ fn inboundDispatcherThread(
 pub fn run(allocator: std.mem.Allocator, config: *const Config, host: []const u8, port: u16) !void {
     // Ensure lifecycle parity: workspace bootstrap files must exist
     // even when users skip onboard and start runtime directly.
-    try onboard.scaffoldWorkspace(allocator, config.workspace_dir, &onboard.ProjectContext{}, null);
+    // Scaffold each agent's per-agent workspace rather than the global workspace,
+    // so identity files (IDENTITY.md, SOUL.md) are placed where the agent runtime
+    // actually reads them from.
+    if (config.agents.len > 0) {
+        for (config.agents) |agent| {
+            if (agent.workspace_dir) |ws| {
+                try onboard.scaffoldWorkspace(allocator, ws, &onboard.ProjectContext{}, null);
+            }
+        }
+    } else {
+        // Backward compat: no agents configured, fall back to global workspace
+        try onboard.scaffoldWorkspace(allocator, config.workspace_dir, &onboard.ProjectContext{}, null);
+    }
 
     health.markComponentOk("daemon");
     shutdown_requested.store(false, .release);

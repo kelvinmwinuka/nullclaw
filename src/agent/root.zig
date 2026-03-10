@@ -245,6 +245,7 @@ pub const Agent = struct {
     default_provider_owned: bool = false,
     default_model: []const u8 = "anthropic/claude-sonnet-4",
     configured_providers: []const config_types.ProviderEntry = &.{},
+    configured_providers_owned: bool = false,
     fallback_providers: []const []const u8 = &.{},
     model_fallbacks: []const config_types.ModelFallbackEntry = &.{},
     temperature: f64,
@@ -449,6 +450,7 @@ pub const Agent = struct {
 
     pub fn deinit(self: *Agent) void {
         if (self.bootstrap) |bp| bp.deinit();
+        if (self.configured_providers_owned) self.allocator.free(self.configured_providers);
         if (self.model_name_owned) self.allocator.free(self.model_name);
         if (self.default_provider_owned) self.allocator.free(self.default_provider);
         if (self.exec_node_id_owned and self.exec_node_id != null) self.allocator.free(self.exec_node_id.?);

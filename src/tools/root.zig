@@ -5,6 +5,7 @@
 //! scheduling, delegation, browser, and image tools.
 
 const std = @import("std");
+const config_types = @import("../config_types.zig");
 const memory_mod = @import("../memory/root.zig");
 const Memory = memory_mod.Memory;
 const bootstrap_mod = @import("../bootstrap/root.zig");
@@ -429,7 +430,7 @@ pub fn allTools(
 
     if (opts.composio_api_key) |api_key| {
         const ct = try allocator.create(composio.ComposioTool);
-        ct.* = .{ .api_key = api_key, .entity_id = "default" };
+        ct.* = .{ .api_key = config_types.expandEnvValue(allocator, api_key), .entity_id = "default" };
         try list.append(allocator, ct.tool());
     }
 

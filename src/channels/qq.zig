@@ -753,7 +753,10 @@ pub const QQChannel = struct {
     }
 
     pub fn initFromConfig(allocator: std.mem.Allocator, cfg: config_types.QQConfig) QQChannel {
-        return init(allocator, cfg);
+        var expanded_cfg = cfg;
+        expanded_cfg.app_secret = config_types.expandEnvValue(allocator, cfg.app_secret);
+        expanded_cfg.bot_token = config_types.expandEnvValue(allocator, cfg.bot_token);
+        return init(allocator, expanded_cfg);
     }
 
     pub fn channelName(_: *QQChannel) []const u8 {
