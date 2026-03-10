@@ -756,19 +756,17 @@ pub fn initRuntime(
     if (config.shared_memory_path) |shared_path| shared_blk: {
         if (shared_path.len == 0) break :shared_blk;
 
-        // Ensure the shared directory exists
-        if (std.fs.path.dirname(shared_path)) |dir| {
-            std.fs.cwd().makePath(dir) catch {};
-        }
+        // Ensure the shared directory exists (shared_path is a directory, not a file)
+        std.fs.cwd().makePath(shared_path) catch {};
 
         // Create the shared backend using the same backend type as primary
         const shared_desc = registry.findBackend(config.backend) orelse break :shared_blk;
         const shared_db_path: ?[*:0]const u8 = if (shared_desc.needs_db_path)
-            allocator.dupeZ(u8, shared_path) catch break :shared_blk
+            std.fs.path.joinZ(allocator, &.{ shared_path, "memory.db" }) catch break :shared_blk
         else
             null;
 
-        const shared_dir = std.fs.path.dirname(shared_path) orelse ".";
+        const shared_dir = shared_path;
         const shared_cfg = registry.BackendConfig{
             .db_path = shared_db_path,
             .workspace_dir = shared_dir,
