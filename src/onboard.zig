@@ -1103,7 +1103,7 @@ fn configureChannelsInteractive(
     var changed = false;
     for (selected.items) |idx| {
         const meta = options.items[idx];
-        const configured = try configureSingleChannel(cfg, out, input_buf, prefix, meta);
+        const configured = try configureSingleChannel(cfg, out, input_buf, prefix, meta, "default");
         changed = changed or configured;
     }
     return changed;
@@ -1115,14 +1115,15 @@ pub fn configureSingleChannel(
     input_buf: []u8,
     prefix: []const u8,
     meta: channel_catalog.ChannelMeta,
+    account_id: []const u8,
 ) !bool {
     return switch (meta.id) {
-        .telegram => configureTelegramChannel(cfg, out, input_buf, prefix),
-        .discord => configureDiscordChannel(cfg, out, input_buf, prefix),
-        .slack => configureSlackChannel(cfg, out, input_buf, prefix),
-        .matrix => configureMatrixChannel(cfg, out, input_buf, prefix),
-        .mattermost => configureMattermostChannel(cfg, out, input_buf, prefix),
-        .signal => configureSignalChannel(cfg, out, input_buf, prefix),
+        .telegram => configureTelegramChannel(cfg, out, input_buf, prefix, account_id),
+        .discord => configureDiscordChannel(cfg, out, input_buf, prefix, account_id),
+        .slack => configureSlackChannel(cfg, out, input_buf, prefix, account_id),
+        .matrix => configureMatrixChannel(cfg, out, input_buf, prefix, account_id),
+        .mattermost => configureMattermostChannel(cfg, out, input_buf, prefix, account_id),
+        .signal => configureSignalChannel(cfg, out, input_buf, prefix, account_id),
         .webhook => configureWebhookChannel(cfg, out, input_buf, prefix),
         .nostr => configureNostrChannel(cfg, out, input_buf, prefix),
         else => blk: {
@@ -1167,7 +1168,7 @@ pub fn parseTelegramAllowFrom(allocator: std.mem.Allocator, raw: []const u8) ![]
     return allow.toOwnedSlice(allocator);
 }
 
-pub fn configureTelegramChannel(cfg: *Config, out: *std.Io.Writer, input_buf: []u8, prefix: []const u8) !bool {
+pub fn configureTelegramChannel(cfg: *Config, out: *std.Io.Writer, input_buf: []u8, prefix: []const u8, account_id: []const u8) !bool {
     var token_buf: [512]u8 = undefined;
     try out.print("{s}  Telegram bot token (required, Enter to skip): ", .{prefix});
     const token = prompt(out, &token_buf, "", "") orelse return false;
@@ -1180,22 +1181,32 @@ pub fn configureTelegramChannel(cfg: *Config, out: *std.Io.Writer, input_buf: []
     const allow_input = prompt(out, input_buf, "", "") orelse return false;
     const allow_from = try parseTelegramAllowFrom(cfg.allocator, allow_input);
 
-    const accounts = try cfg.allocator.alloc(config_mod.TelegramConfig, 1);
-    accounts[0] = .{
-        .account_id = "default",
+    const new_account = config_mod.TelegramConfig{
+        .account_id = try cfg.allocator.dupe(u8, account_id),
         .bot_token = try cfg.allocator.dupe(u8, token),
         .allow_from = allow_from,
     };
-    cfg.channels.telegram = accounts;
+
+    // Append to existing accounts (preserving any previously configured ones)
+    var list = std.ArrayListUnmanaged(config_mod.TelegramConfig).empty;
+    try list.ensureTotalCapacity(cfg.allocator, cfg.channels.telegram.len + 1);
+    for (cfg.channels.telegram) |existing| {
+        // Skip any existing account with the same ID (replaced by the new one)
+        if (std.mem.eql(u8, existing.account_id, account_id)) continue;
+        try list.append(cfg.allocator, existing);
+    }
+    try list.append(cfg.allocator, new_account);
+    cfg.channels.telegram = try list.toOwnedSlice(cfg.allocator);
+
     if (allow_from.len == 1 and std.mem.eql(u8, allow_from[0], "*")) {
-        try out.print("{s}  -> Telegram configured (allow_from=*)\n", .{prefix});
+        try out.print("{s}  -> Telegram configured (account={s}, allow_from=*)\n", .{ prefix, account_id });
     } else {
-        try out.print("{s}  -> Telegram configured ({d} allow_from entries)\n", .{ prefix, allow_from.len });
+        try out.print("{s}  -> Telegram configured (account={s}, {d} allow_from entries)\n", .{ prefix, account_id, allow_from.len });
     }
     return true;
 }
 
-fn configureDiscordChannel(cfg: *Config, out: *std.Io.Writer, input_buf: []u8, prefix: []const u8) !bool {
+fn configureDiscordChannel(cfg: *Config, out: *std.Io.Writer, input_buf: []u8, prefix: []const u8, account_id: []const u8) !bool {
     var token_buf: [512]u8 = undefined;
     try out.print("{s}  Discord bot token (required, Enter to skip): ", .{prefix});
     const token = prompt(out, &token_buf, "", "") orelse return false;
@@ -1207,18 +1218,26 @@ fn configureDiscordChannel(cfg: *Config, out: *std.Io.Writer, input_buf: []u8, p
     try out.print("{s}  Discord guild ID (optional): ", .{prefix});
     const guild_id = prompt(out, input_buf, "", "") orelse return false;
 
-    const accounts = try cfg.allocator.alloc(config_mod.DiscordConfig, 1);
-    accounts[0] = .{
-        .account_id = "default",
+    const new_account = config_mod.DiscordConfig{
+        .account_id = try cfg.allocator.dupe(u8, account_id),
         .token = try cfg.allocator.dupe(u8, token),
         .guild_id = if (guild_id.len > 0) try cfg.allocator.dupe(u8, guild_id) else null,
     };
-    cfg.channels.discord = accounts;
-    try out.print("{s}  -> Discord configured\n", .{prefix});
+
+    var list = std.ArrayListUnmanaged(config_mod.DiscordConfig).empty;
+    try list.ensureTotalCapacity(cfg.allocator, cfg.channels.discord.len + 1);
+    for (cfg.channels.discord) |existing| {
+        if (std.mem.eql(u8, existing.account_id, account_id)) continue;
+        try list.append(cfg.allocator, existing);
+    }
+    try list.append(cfg.allocator, new_account);
+    cfg.channels.discord = try list.toOwnedSlice(cfg.allocator);
+
+    try out.print("{s}  -> Discord configured (account={s})\n", .{ prefix, account_id });
     return true;
 }
 
-fn configureSlackChannel(cfg: *Config, out: *std.Io.Writer, input_buf: []u8, prefix: []const u8) !bool {
+fn configureSlackChannel(cfg: *Config, out: *std.Io.Writer, input_buf: []u8, prefix: []const u8, account_id: []const u8) !bool {
     var bot_token_buf: [512]u8 = undefined;
     var app_token_buf: [512]u8 = undefined;
     try out.print("{s}  Slack bot token (required, Enter to skip): ", .{prefix});
@@ -1238,20 +1257,28 @@ fn configureSlackChannel(cfg: *Config, out: *std.Io.Writer, input_buf: []u8, pre
         if (secret.len > 0) signing_secret = try cfg.allocator.dupe(u8, secret);
     }
 
-    const accounts = try cfg.allocator.alloc(config_mod.SlackConfig, 1);
-    accounts[0] = .{
-        .account_id = "default",
+    const new_account = config_mod.SlackConfig{
+        .account_id = try cfg.allocator.dupe(u8, account_id),
         .mode = if (app_token.len > 0) .socket else .http,
         .bot_token = try cfg.allocator.dupe(u8, bot_token),
         .app_token = if (app_token.len > 0) try cfg.allocator.dupe(u8, app_token) else null,
         .signing_secret = signing_secret,
     };
-    cfg.channels.slack = accounts;
-    try out.print("{s}  -> Slack configured\n", .{prefix});
+
+    var list = std.ArrayListUnmanaged(config_mod.SlackConfig).empty;
+    try list.ensureTotalCapacity(cfg.allocator, cfg.channels.slack.len + 1);
+    for (cfg.channels.slack) |existing| {
+        if (std.mem.eql(u8, existing.account_id, account_id)) continue;
+        try list.append(cfg.allocator, existing);
+    }
+    try list.append(cfg.allocator, new_account);
+    cfg.channels.slack = try list.toOwnedSlice(cfg.allocator);
+
+    try out.print("{s}  -> Slack configured (account={s})\n", .{ prefix, account_id });
     return true;
 }
 
-fn configureMattermostChannel(cfg: *Config, out: *std.Io.Writer, input_buf: []u8, prefix: []const u8) !bool {
+fn configureMattermostChannel(cfg: *Config, out: *std.Io.Writer, input_buf: []u8, prefix: []const u8, account_id: []const u8) !bool {
     var base_url_buf: [512]u8 = undefined;
     try out.print("{s}  Mattermost base URL (required, Enter to skip): ", .{prefix});
     const base_url = prompt(out, &base_url_buf, "", "") orelse return false;
@@ -1267,18 +1294,26 @@ fn configureMattermostChannel(cfg: *Config, out: *std.Io.Writer, input_buf: []u8
         return false;
     }
 
-    const accounts = try cfg.allocator.alloc(config_mod.MattermostConfig, 1);
-    accounts[0] = .{
-        .account_id = "default",
+    const new_account = config_mod.MattermostConfig{
+        .account_id = try cfg.allocator.dupe(u8, account_id),
         .bot_token = try cfg.allocator.dupe(u8, bot_token),
         .base_url = try cfg.allocator.dupe(u8, base_url),
     };
-    cfg.channels.mattermost = accounts;
-    try out.print("{s}  -> Mattermost configured\n", .{prefix});
+
+    var list = std.ArrayListUnmanaged(config_mod.MattermostConfig).empty;
+    try list.ensureTotalCapacity(cfg.allocator, cfg.channels.mattermost.len + 1);
+    for (cfg.channels.mattermost) |existing| {
+        if (std.mem.eql(u8, existing.account_id, account_id)) continue;
+        try list.append(cfg.allocator, existing);
+    }
+    try list.append(cfg.allocator, new_account);
+    cfg.channels.mattermost = try list.toOwnedSlice(cfg.allocator);
+
+    try out.print("{s}  -> Mattermost configured (account={s})\n", .{ prefix, account_id });
     return true;
 }
 
-fn configureMatrixChannel(cfg: *Config, out: *std.Io.Writer, _: []u8, prefix: []const u8) !bool {
+fn configureMatrixChannel(cfg: *Config, out: *std.Io.Writer, _: []u8, prefix: []const u8, account_id: []const u8) !bool {
     var homeserver_buf: [512]u8 = undefined;
     var access_token_buf: [512]u8 = undefined;
     var room_id_buf: [512]u8 = undefined;
@@ -1307,21 +1342,29 @@ fn configureMatrixChannel(cfg: *Config, out: *std.Io.Writer, _: []u8, prefix: []
     try out.print("{s}  Matrix user ID (optional, for typing indicators): ", .{prefix});
     const user_id = prompt(out, &user_id_buf, "", "") orelse return false;
 
-    const accounts = try cfg.allocator.alloc(config_mod.MatrixConfig, 1);
-    accounts[0] = .{
-        .account_id = "default",
+    const new_account = config_mod.MatrixConfig{
+        .account_id = try cfg.allocator.dupe(u8, account_id),
         .homeserver = try cfg.allocator.dupe(u8, homeserver),
         .access_token = try cfg.allocator.dupe(u8, access_token),
         .room_id = try cfg.allocator.dupe(u8, room_id),
         .user_id = if (user_id.len > 0) try cfg.allocator.dupe(u8, user_id) else null,
         .allow_from = &[_][]const u8{"*"},
     };
-    cfg.channels.matrix = accounts;
-    try out.print("{s}  -> Matrix configured (allow_from=*)\n", .{prefix});
+
+    var list = std.ArrayListUnmanaged(config_mod.MatrixConfig).empty;
+    try list.ensureTotalCapacity(cfg.allocator, cfg.channels.matrix.len + 1);
+    for (cfg.channels.matrix) |existing| {
+        if (std.mem.eql(u8, existing.account_id, account_id)) continue;
+        try list.append(cfg.allocator, existing);
+    }
+    try list.append(cfg.allocator, new_account);
+    cfg.channels.matrix = try list.toOwnedSlice(cfg.allocator);
+
+    try out.print("{s}  -> Matrix configured (account={s})\n", .{ prefix, account_id });
     return true;
 }
 
-fn configureSignalChannel(cfg: *Config, out: *std.Io.Writer, input_buf: []u8, prefix: []const u8) !bool {
+fn configureSignalChannel(cfg: *Config, out: *std.Io.Writer, input_buf: []u8, prefix: []const u8, account_id: []const u8) !bool {
     var http_url_buf: [512]u8 = undefined;
     var account_buf: [512]u8 = undefined;
     try out.print("{s}  Signal daemon URL [http://127.0.0.1:8080]: ", .{prefix});
@@ -1342,16 +1385,24 @@ fn configureSignalChannel(cfg: *Config, out: *std.Io.Writer, input_buf: []u8, pr
     const ignore_input = prompt(out, input_buf, "", "n") orelse return false;
     const ignore_attachments = ignore_input.len > 0 and (ignore_input[0] == 'y' or ignore_input[0] == 'Y');
 
-    const accounts = try cfg.allocator.alloc(config_mod.SignalConfig, 1);
-    accounts[0] = .{
-        .account_id = "default",
+    const new_account = config_mod.SignalConfig{
+        .account_id = try cfg.allocator.dupe(u8, account_id),
         .http_url = try cfg.allocator.dupe(u8, http_url),
         .account = try cfg.allocator.dupe(u8, account),
         .allow_from = &[_][]const u8{"*"},
         .ignore_attachments = ignore_attachments,
     };
-    cfg.channels.signal = accounts;
-    try out.print("{s}  -> Signal configured (allow_from=*)\n", .{prefix});
+
+    var list = std.ArrayListUnmanaged(config_mod.SignalConfig).empty;
+    try list.ensureTotalCapacity(cfg.allocator, cfg.channels.signal.len + 1);
+    for (cfg.channels.signal) |existing| {
+        if (std.mem.eql(u8, existing.account_id, account_id)) continue;
+        try list.append(cfg.allocator, existing);
+    }
+    try list.append(cfg.allocator, new_account);
+    cfg.channels.signal = try list.toOwnedSlice(cfg.allocator);
+
+    try out.print("{s}  -> Signal configured (account={s})\n", .{ prefix, account_id });
     return true;
 }
 

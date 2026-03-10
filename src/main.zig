@@ -596,15 +596,28 @@ fn runChannelAdd(_: std.mem.Allocator, cfg: *yc.config.Config, args: []const []c
     var input_buf: [512]u8 = undefined;
     yc.onboard.resetStdinLineReader();
 
-    // 3. Run channel-specific interactive configurator
-    const configured = try yc.onboard.configureSingleChannel(cfg, out, &input_buf, "", meta);
+    // 3. Account ID prompt (for slice-typed channels only)
+    var account_id_buf: [256]u8 = undefined;
+    const account_id: []const u8 = switch (meta.id) {
+        .webhook, .nostr, .cli => "default",
+        else => blk: {
+            // Show existing accounts if any
+            _ = try printExistingAccounts(cfg, meta.id, meta.key, out);
+            try out.writeAll("Account ID [default]: ");
+            const entered = yc.onboard.prompt(out, &account_id_buf, "", "default") orelse return;
+            break :blk entered;
+        },
+    };
+
+    // 4. Run channel-specific interactive configurator
+    const configured = try yc.onboard.configureSingleChannel(cfg, out, &input_buf, "", meta, account_id);
     if (!configured) {
         try out.writeAll("Channel setup skipped.\n");
         try out.flush();
         return;
     }
 
-    // 4. Agent binding prompt (only if agents are configured)
+    // 5. Agent binding prompt (only if agents are configured)
     if (cfg.agents.len > 0) {
         try out.writeAll("\nBind this channel to an agent?\n");
         for (cfg.agents, 0..) |a, idx| {
@@ -623,16 +636,16 @@ fn runChannelAdd(_: std.mem.Allocator, cfg: *yc.config.Config, args: []const []c
                 const agent_name = cfg.agents[idx].name;
 
                 // Determine account_id for the binding
-                const account_id: ?[]const u8 = switch (meta.id) {
+                const binding_account_id: ?[]const u8 = switch (meta.id) {
                     .webhook, .nostr => null,
-                    else => try cfg.allocator.dupe(u8, "default"),
+                    else => try cfg.allocator.dupe(u8, account_id),
                 };
 
                 const binding = yc.agent_routing.AgentBinding{
                     .agent_id = try cfg.allocator.dupe(u8, agent_name),
                     .match = .{
                         .channel = try cfg.allocator.dupe(u8, meta.key),
-                        .account_id = account_id,
+                        .account_id = binding_account_id,
                     },
                 };
 
@@ -649,10 +662,28 @@ fn runChannelAdd(_: std.mem.Allocator, cfg: *yc.config.Config, args: []const []c
         }
     }
 
-    // 5. Save config
+    // 6. Save config
     try cfg.save();
     try out.writeAll("Channel configuration saved.\n");
     try out.flush();
+}
+
+/// Prints existing account IDs for a slice-typed channel (if any exist).
+/// Returns the count of existing accounts.
+fn printExistingAccounts(cfg: *const yc.config.Config, id: yc.channel_catalog.ChannelId, key: []const u8, out: *std.Io.Writer) !usize {
+    const count = yc.channel_catalog.configuredCount(cfg, id);
+    if (count == 0) return 0;
+    try out.print("Existing {s} accounts:", .{key});
+    switch (id) {
+        inline .telegram, .discord, .slack, .matrix, .mattermost, .signal, .imessage, .whatsapp, .irc, .lark, .dingtalk, .email, .line, .qq, .onebot, .maixcam, .web => |tag| {
+            for (@field(cfg.channels, @tagName(tag))) |item| {
+                try out.print(" {s}", .{item.account_id});
+            }
+        },
+        .webhook, .nostr, .cli => {},
+    }
+    try out.writeAll("\n");
+    return count;
 }
 
 // ── Skills ───────────────────────────────────────────────────────
