@@ -86,6 +86,7 @@ fn maybePrintLastProviderApiError(
 }
 
 const ParsedAgentArgs = struct {
+    agent_name: ?[]const u8 = null,
     message_arg: ?[]const u8 = null,
     session_id: ?[]const u8 = null,
     provider_override: ?[]const u8 = null,
@@ -126,6 +127,10 @@ fn parseAgentArgs(args: []const []const u8) AgentArgParseResult {
             i += 1;
             const temp = std.fmt.parseFloat(f64, args[i]) catch return .{ .invalid_temperature = args[i] };
             parsed.temperature_override = temp;
+        } else if (std.mem.eql(u8, arg, "-n") or std.mem.eql(u8, arg, "--name")) {
+            if (i + 1 >= args.len) return .{ .missing_value = arg };
+            i += 1;
+            parsed.agent_name = args[i];
         } else if (std.mem.eql(u8, arg, "--verbose") or std.mem.eql(u8, arg, "-v")) {
             parsed.verbose = true;
         }
@@ -153,6 +158,50 @@ pub fn run(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
             return;
         },
     };
+    // Resolve agent name: explicit --name/-n flag, or default to first configured agent
+    const agent_name_resolved: ?[]const u8 = parsed_args.agent_name orelse
+        if (cfg.agents.len > 0) cfg.agents[0].name else null;
+
+    // Apply named agent config
+    if (agent_name_resolved) |agent_name| {
+        var found = false;
+        for (cfg.agents) |a| {
+            if (std.mem.eql(u8, a.name, agent_name)) {
+                cfg.default_provider = a.provider;
+                cfg.default_model = a.model;
+                if (a.api_key) |key| {
+                    // Store in providers section so runtime bundle picks it up
+                    const config_mod = @import("../config.zig");
+                    const entries = try cfg.allocator.alloc(config_mod.ProviderEntry, 1);
+                    entries[0] = .{
+                        .name = a.provider,
+                        .api_key = key,
+                    };
+                    cfg.providers = entries;
+                }
+                if (a.temperature) |temp| {
+                    cfg.default_temperature = temp;
+                    cfg.temperature = temp;
+                }
+                if (a.system_prompt) |_| {
+                    // Named agents use system_prompt through delegate tool;
+                    // CLI agent builds prompt from workspace files (IDENTITY.md, SOUL.md).
+                    // Since workspace_dir is overridden, the correct identity is loaded.
+                }
+                if (a.workspace_dir) |wd| {
+                    cfg.workspace_dir = wd;
+                    cfg.workspace_dir_override = wd;
+                }
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            log.err("Agent '{s}' not found. Use `nullclaw agents list` to see configured agents.", .{agent_name});
+            return;
+        }
+    }
+    // CLI flag overrides (take precedence over named agent config)
     if (parsed_args.provider_override) |provider| {
         cfg.default_provider = provider;
     }
@@ -549,6 +598,71 @@ test "parseAgentArgs returns error for invalid temperature value" {
         .invalid_temperature => |value| try std.testing.expectEqualStrings("hot", value),
         else => unreachable,
     }
+}
+
+test "parseAgentArgs parses --name flag" {
+    const args = [_][]const u8{ "--name", "mybot" };
+    const parsed = switch (parseAgentArgs(&args)) {
+        .ok => |value| value,
+        else => unreachable,
+    };
+    try std.testing.expectEqualStrings("mybot", parsed.agent_name.?);
+}
+
+test "parseAgentArgs parses -n short flag" {
+    const args = [_][]const u8{ "-n", "assistant" };
+    const parsed = switch (parseAgentArgs(&args)) {
+        .ok => |value| value,
+        else => unreachable,
+    };
+    try std.testing.expectEqualStrings("assistant", parsed.agent_name.?);
+}
+
+test "parseAgentArgs -n with -m message" {
+    const args = [_][]const u8{ "-n", "mybot", "-m", "Hello!" };
+    const parsed = switch (parseAgentArgs(&args)) {
+        .ok => |value| value,
+        else => unreachable,
+    };
+    try std.testing.expectEqualStrings("mybot", parsed.agent_name.?);
+    try std.testing.expectEqualStrings("Hello!", parsed.message_arg.?);
+}
+
+test "parseAgentArgs positional arg does not set agent_name" {
+    const args = [_][]const u8{ "mybot", "-m", "Hello!" };
+    const parsed = switch (parseAgentArgs(&args)) {
+        .ok => |value| value,
+        else => unreachable,
+    };
+    // Positional args are no longer recognized — agent_name requires --name/-n
+    try std.testing.expect(parsed.agent_name == null);
+    try std.testing.expectEqualStrings("Hello!", parsed.message_arg.?);
+}
+
+test "parseAgentArgs returns error for missing --name value" {
+    const args = [_][]const u8{"--name"};
+    switch (parseAgentArgs(&args)) {
+        .missing_value => |opt| try std.testing.expectEqualStrings("--name", opt),
+        else => unreachable,
+    }
+}
+
+test "parseAgentArgs returns error for missing -n value" {
+    const args = [_][]const u8{"-n"};
+    switch (parseAgentArgs(&args)) {
+        .missing_value => |opt| try std.testing.expectEqualStrings("-n", opt),
+        else => unreachable,
+    }
+}
+
+test "parseAgentArgs defaults to null agent_name with no args" {
+    const args = [_][]const u8{};
+    const parsed = switch (parseAgentArgs(&args)) {
+        .ok => |value| value,
+        else => unreachable,
+    };
+    try std.testing.expect(parsed.agent_name == null);
+    try std.testing.expect(parsed.message_arg == null);
 }
 
 test "shouldPrintOpenAiCodexHint true when codex auth exists and provider differs" {

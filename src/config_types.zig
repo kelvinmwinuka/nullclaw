@@ -795,6 +795,7 @@ pub const MemoryConfig = struct {
     api: MemoryApiConfig = .{},
     retrieval_stages: MemoryRetrievalStagesConfig = .{},
     summarizer: MemorySummarizerConfig = .{},
+    shared_memory_path: ?[]const u8 = null,
 
     /// Apply profile defaults. Only sets fields that are still at their default values,
     /// so explicit user overrides always win (profile is applied AFTER parsing).
@@ -1294,6 +1295,7 @@ pub const NamedAgentConfig = struct {
     api_key: ?[]const u8 = null,
     temperature: ?f64 = null,
     max_depth: u32 = 3,
+    workspace_dir: ?[]const u8 = null,
 };
 
 // ── MCP Server Config ──────────────────────────────────────────

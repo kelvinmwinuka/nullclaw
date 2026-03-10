@@ -366,6 +366,14 @@ fn subagentThreadFn(ctx: *ThreadContext) void {
         if (agent_cfg.temperature) |t| temperature = t;
     }
 
+    // Resolve workspace_dir: per-agent override takes precedence over global.
+    const resolved_workspace_dir = if (ctx.agent_name) |agent_name| blk: {
+        if (ctx.manager.findAgent(agent_name)) |agent_cfg| {
+            break :blk agent_cfg.workspace_dir orelse ctx.manager.workspace_dir;
+        }
+        break :blk ctx.manager.workspace_dir;
+    } else ctx.manager.workspace_dir;
+
     if (ctx.manager.task_runner) |runner| {
         const request = TaskRunRequest{
             .task = ctx.task,
@@ -374,7 +382,7 @@ fn subagentThreadFn(ctx: *ThreadContext) void {
             .default_provider = default_provider,
             .default_model = default_model,
             .temperature = temperature,
-            .workspace_dir = ctx.manager.workspace_dir,
+            .workspace_dir = resolved_workspace_dir,
             .allowed_paths = ctx.manager.allowed_paths,
             .http_enabled = ctx.manager.http_enabled,
             .http_allowed_domains = ctx.manager.http_allowed_domains,

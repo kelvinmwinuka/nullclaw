@@ -24,6 +24,7 @@ const Tool = tools_mod.Tool;
 const SecurityPolicy = @import("security/policy.zig").SecurityPolicy;
 const streaming = @import("streaming.zig");
 const thread_stacks = @import("thread_stacks.zig");
+const config_types = @import("config_types.zig");
 const log = std.log.scoped(.session);
 const MESSAGE_LOG_MAX_BYTES: usize = 4096;
 const TOKEN_USAGE_LEDGER_FILENAME = "llm_token_usage.jsonl";
@@ -71,6 +72,7 @@ pub const SessionManager = struct {
     mem_rt: ?*memory_mod.MemoryRuntime = null,
     observer: Observer,
     policy: ?*const SecurityPolicy = null,
+    agents: []const config_types.NamedAgentConfig,
 
     mutex: std.Thread.Mutex,
     usage_log_mutex: std.Thread.Mutex,
@@ -100,6 +102,7 @@ pub const SessionManager = struct {
             .session_store = session_store,
             .response_cache = response_cache,
             .observer = observer_i,
+            .agents = config.agents,
             .mutex = .{},
             .usage_log_mutex = .{},
             .usage_ledger_state_initialized = false,
@@ -151,6 +154,21 @@ pub const SessionManager = struct {
         if (self.config.diagnostics.token_usage_ledger_enabled) {
             agent.usage_record_callback = usageRecordForwarder;
             agent.usage_record_ctx = @ptrCast(self);
+        }
+
+        // Per-agent workspace override: extract agent_id from session_key
+        // (format: "agent:{agent_id}:...") and look up matching named agent config.
+        if (self.agents.len > 0) {
+            if (extractAgentId(session_key)) |agent_id| {
+                for (self.agents) |agent_cfg| {
+                    if (std.mem.eql(u8, agent_cfg.name, agent_id)) {
+                        if (agent_cfg.workspace_dir) |ws| {
+                            agent.workspace_dir = ws;
+                        }
+                        break;
+                    }
+                }
+            }
         }
 
         session.* = .{
@@ -550,6 +568,23 @@ pub const SessionManager = struct {
         return evicted;
     }
 };
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Helpers
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// Extract the agent_id from a session key.
+/// Session keys follow the pattern "agent:{agent_id}:..." (see agent_routing.zig).
+/// Returns null if the key does not match the expected format.
+fn extractAgentId(session_key: []const u8) ?[]const u8 {
+    const prefix = "agent:";
+    if (!std.mem.startsWith(u8, session_key, prefix)) return null;
+    const rest = session_key[prefix.len..];
+    if (rest.len == 0) return null;
+    const end = std.mem.indexOfScalar(u8, rest, ':') orelse rest.len;
+    if (end == 0) return null;
+    return rest[0..end];
+}
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Tests
@@ -1698,4 +1733,108 @@ test "reloadSkillsAll does not affect session count" {
 
     _ = sm.reloadSkillsAll();
     try testing.expectEqual(@as(usize, 2), sm.sessionCount());
+}
+
+// ---------------------------------------------------------------------------
+// 7. extractAgentId tests
+// ---------------------------------------------------------------------------
+
+test "extractAgentId parses standard session key" {
+    try testing.expectEqualStrings("helper", extractAgentId("agent:helper:telegram:direct:user1").?);
+}
+
+test "extractAgentId parses agent-only key" {
+    try testing.expectEqualStrings("mybot", extractAgentId("agent:mybot").?);
+}
+
+test "extractAgentId returns null for non-agent keys" {
+    try testing.expect(extractAgentId("telegram:chat1") == null);
+    try testing.expect(extractAgentId("user:1") == null);
+    try testing.expect(extractAgentId("") == null);
+}
+
+test "extractAgentId returns null for malformed agent prefix" {
+    try testing.expect(extractAgentId("agent:") == null);
+    try testing.expect(extractAgentId("agent::foo") == null);
+}
+
+test "extractAgentId handles main session key" {
+    try testing.expectEqualStrings("assistant", extractAgentId("agent:assistant:main").?);
+}
+
+// ---------------------------------------------------------------------------
+// 8. Per-agent workspace override tests
+// ---------------------------------------------------------------------------
+
+test "getOrCreate overrides workspace_dir for matching named agent" {
+    var mock = MockProvider{ .response = "ok" };
+    var cfg = testConfig();
+    const agents = [_]config_types.NamedAgentConfig{.{
+        .name = "helper",
+        .provider = "openai",
+        .model = "gpt-4",
+        .workspace_dir = "/tmp/agent_helper",
+    }};
+    cfg.agents = &agents;
+
+    var sm = testSessionManager(testing.allocator, &mock, &cfg);
+    defer sm.deinit();
+
+    const session = try sm.getOrCreate("agent:helper:telegram:direct:user1");
+    try testing.expectEqualStrings("/tmp/agent_helper", session.agent.workspace_dir);
+}
+
+test "getOrCreate uses default workspace_dir when agent has no override" {
+    var mock = MockProvider{ .response = "ok" };
+    var cfg = testConfig();
+    const agents = [_]config_types.NamedAgentConfig{.{
+        .name = "helper",
+        .provider = "openai",
+        .model = "gpt-4",
+    }};
+    cfg.agents = &agents;
+
+    var sm = testSessionManager(testing.allocator, &mock, &cfg);
+    defer sm.deinit();
+
+    const session = try sm.getOrCreate("agent:helper:telegram:direct:user1");
+    try testing.expectEqualStrings("/tmp/yc_test", session.agent.workspace_dir);
+}
+
+test "getOrCreate uses default workspace_dir for non-matching agent" {
+    var mock = MockProvider{ .response = "ok" };
+    var cfg = testConfig();
+    const agents = [_]config_types.NamedAgentConfig{.{
+        .name = "helper",
+        .provider = "openai",
+        .model = "gpt-4",
+        .workspace_dir = "/tmp/agent_helper",
+    }};
+    cfg.agents = &agents;
+
+    var sm = testSessionManager(testing.allocator, &mock, &cfg);
+    defer sm.deinit();
+
+    // Session key references "unknown" agent, not "helper"
+    const session = try sm.getOrCreate("agent:unknown:telegram:direct:user1");
+    try testing.expectEqualStrings("/tmp/yc_test", session.agent.workspace_dir);
+}
+
+test "getOrCreate uses default workspace_dir for non-agent session keys" {
+    var mock = MockProvider{ .response = "ok" };
+    var cfg = testConfig();
+    const agents = [_]config_types.NamedAgentConfig{.{
+        .name = "helper",
+        .provider = "openai",
+        .model = "gpt-4",
+        .workspace_dir = "/tmp/agent_helper",
+    }};
+    cfg.agents = &agents;
+
+    var sm = testSessionManager(testing.allocator, &mock, &cfg);
+    defer sm.deinit();
+
+    // Session key without "agent:" prefix
+    const session = try sm.getOrCreate("telegram:chat1");
+    try testing.expectEqualStrings("/tmp/yc_test", session.agent.workspace_dir);
 }

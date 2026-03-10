@@ -16,6 +16,7 @@ const log = std.log.scoped(.main);
 
 const Command = enum {
     agent,
+    agents,
     gateway,
     service,
     status,
@@ -38,6 +39,7 @@ const Command = enum {
 
 const SERVICE_SUBCOMMANDS = "install|start|stop|restart|status|uninstall";
 const CRON_SUBCOMMANDS = "list|add|add-agent|once|once-agent|remove|pause|resume|run|update|runs";
+const AGENTS_SUBCOMMANDS = "add|list|remove";
 const CHANNEL_SUBCOMMANDS = "list|start|status|add|remove";
 const SKILLS_SUBCOMMANDS = "list|install|remove|info";
 const HARDWARE_SUBCOMMANDS = "scan|flash|monitor";
@@ -55,6 +57,7 @@ const TOP_LEVEL_USAGE = std.fmt.comptimePrint(
     \\COMMANDS:
     \\  onboard      Initialize workspace and configuration
     \\  agent        Start the AI agent loop
+    \\  agents       Manage named agents (add/list/remove)
     \\  gateway      Start the gateway server (HTTP/WebSocket)
     \\  service      Manage OS service lifecycle
     \\  status       Show system status
@@ -75,7 +78,8 @@ const TOP_LEVEL_USAGE = std.fmt.comptimePrint(
     \\
     \\OPTIONS:
     \\  onboard [--interactive] [--api-key KEY] [--provider PROV] [--model MODEL] [--memory MEM]
-    \\  agent [-m MESSAGE] [-s SESSION] [--provider PROVIDER] [--model MODEL] [--temperature TEMP]
+    \\  agent [-n NAME] [-m MESSAGE] [-s SESSION] [--provider PROVIDER] [--model MODEL] [--temperature TEMP]
+    \\  agents <{s}>
     \\  gateway [--port PORT] [--host HOST]
     \\  version | --version | -V
     \\  service <{s}>
@@ -93,6 +97,7 @@ const TOP_LEVEL_USAGE = std.fmt.comptimePrint(
     \\
 ,
     .{
+        AGENTS_SUBCOMMANDS,
         SERVICE_SUBCOMMANDS,
         CRON_SUBCOMMANDS,
         CHANNEL_SUBCOMMANDS,
@@ -108,6 +113,7 @@ const TOP_LEVEL_USAGE = std.fmt.comptimePrint(
 fn parseCommand(arg: []const u8) ?Command {
     const command_map = std.StaticStringMap(Command).initComptime(.{
         .{ "agent", .agent },
+        .{ "agents", .agents },
         .{ "gateway", .gateway },
         .{ "service", .service },
         .{ "status", .status },
@@ -192,6 +198,7 @@ pub fn main() !void {
         .version => printVersion(),
         .status => try yc.status.run(allocator),
         .agent => try yc.agent.run(allocator, sub_args),
+        .agents => try yc.agents_cmd.run(allocator, sub_args),
         .onboard => try runOnboard(allocator, sub_args),
         .doctor => try yc.doctor.run(allocator),
         .help => printUsage(),
@@ -2713,6 +2720,7 @@ test "parse known commands" {
 }
 
 test "top level usage stays aligned with current subcommand synopses" {
+    try std.testing.expect(std.mem.containsAtLeast(u8, TOP_LEVEL_USAGE, 1, "agents <" ++ AGENTS_SUBCOMMANDS ++ ">"));
     try std.testing.expect(std.mem.containsAtLeast(u8, TOP_LEVEL_USAGE, 1, "service <" ++ SERVICE_SUBCOMMANDS ++ ">"));
     try std.testing.expect(std.mem.containsAtLeast(u8, TOP_LEVEL_USAGE, 1, "cron <" ++ CRON_SUBCOMMANDS ++ "> [ARGS]"));
     try std.testing.expect(std.mem.containsAtLeast(u8, TOP_LEVEL_USAGE, 1, "channel <" ++ CHANNEL_SUBCOMMANDS ++ "> [ARGS]"));
