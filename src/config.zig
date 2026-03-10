@@ -1000,7 +1000,8 @@ pub const Config = struct {
     }
 
     /// Print configured models summary to stderr (for startup banners).
-    pub fn printModelConfig(self: *const Config) void {
+    /// `active_agent` optionally marks the currently active agent with `*`.
+    pub fn printModelConfig(self: *const Config, active_agent: ?[]const u8) void {
         std.debug.print("  Model:    {s}\n", .{self.default_model orelse "(not set)"});
         std.debug.print("  Provider: {s}\n", .{self.default_provider});
         if (self.model_routes.len > 0) {
@@ -1012,7 +1013,9 @@ pub const Config = struct {
         if (self.agents.len > 0) {
             std.debug.print("  Agents:   {d} configured\n", .{self.agents.len});
             for (self.agents) |a| {
-                std.debug.print("            {s} → {s}/{s}\n", .{ a.name, a.provider, a.model });
+                const is_active = if (active_agent) |name| std.mem.eql(u8, a.name, name) else false;
+                const prefix: []const u8 = if (is_active) "          * " else "            ";
+                std.debug.print("{s}{s} → {s}/{s}\n", .{ prefix, a.name, a.provider, a.model });
             }
         }
     }

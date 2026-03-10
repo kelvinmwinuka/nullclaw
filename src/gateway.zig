@@ -2712,7 +2712,7 @@ pub fn run(allocator: std.mem.Allocator, host: []const u8, port: u16, config_ptr
             try stdout.flush();
         }
         // In daemon mode the parent already prints model/provider.
-        if (config_ptr == null) cfg.printModelConfig();
+        if (config_ptr == null) cfg.printModelConfig(null);
     }
     if (state.pairing_guard) |*guard| {
         if (guard.pairingCode()) |code| {

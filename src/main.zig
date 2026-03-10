@@ -1851,7 +1851,7 @@ fn runSignalChannel(allocator: std.mem.Allocator, args: []const []const u8, conf
     const temperature = config.default_temperature;
 
     std.debug.print("nullclaw Signal bot starting...\n", .{});
-    config.printModelConfig();
+    config.printModelConfig(null);
     std.debug.print("  Temperature: {d:.1}\n", .{temperature});
     std.debug.print("  Signal URL: {s}\n", .{signal_config.http_url});
     std.debug.print("  Account: {s}\n", .{signal_config.account});
