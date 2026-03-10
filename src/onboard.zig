@@ -1109,7 +1109,7 @@ fn configureChannelsInteractive(
     return changed;
 }
 
-fn configureSingleChannel(
+pub fn configureSingleChannel(
     cfg: *Config,
     out: *std.Io.Writer,
     input_buf: []u8,

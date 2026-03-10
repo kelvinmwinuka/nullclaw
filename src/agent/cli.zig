@@ -394,7 +394,7 @@ pub fn run(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
     }
 
     // Interactive REPL mode
-    cfg.printModelConfig();
+    cfg.printModelConfig(agent_name_resolved);
     try w.print("nullclaw Agent -- Interactive Mode\n", .{});
     try w.print("Provider: {s} | Model: {s}\n", .{
         cfg.default_provider,
