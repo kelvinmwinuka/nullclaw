@@ -14,6 +14,8 @@ const build_options = @import("build_options");
 const platform = @import("platform.zig");
 const config_mod = @import("config.zig");
 const Config = config_mod.Config;
+const config_types = @import("config_types.zig");
+const agent_routing = @import("agent_routing.zig");
 const channel_catalog = @import("channel_catalog.zig");
 const memory_root = @import("memory/root.zig");
 const http_util = @import("http_util.zig");
@@ -707,6 +709,9 @@ pub fn runQuickSetup(allocator: std.mem.Allocator, api_key: ?[]const u8, provide
     // Scaffold workspace files
     try scaffoldWorkspace(allocator, cfg.workspace_dir, &ProjectContext{}, null);
 
+    // Register as default agent in agents.list (no bindings — quick setup has no channels)
+    try createDefaultAgentEntry(&cfg, "nullclaw");
+
     // Save config so subsequent commands can find it
     try cfg.save();
 
@@ -892,6 +897,114 @@ pub fn memoryProfileForBackend(backend: []const u8) []const u8 {
     if (std.mem.eql(u8, backend, "postgres")) return "postgres_keyword";
     if (std.mem.eql(u8, backend, "none")) return "minimal_none";
     return "custom";
+}
+
+// ── Default agent creation helpers ──────────────────────────────
+
+/// Check whether an agent with the given name already exists in cfg.agents.
+fn agentExists(cfg: *const Config, name: []const u8) bool {
+    for (cfg.agents) |a| {
+        if (std.mem.eql(u8, a.name, name)) return true;
+    }
+    return false;
+}
+
+/// Create a default agent entry in cfg.agents for the onboarding flow.
+/// Extracts the API key from cfg.providers if one was set during onboarding.
+/// Skips creation if an agent with the same name already exists.
+fn createDefaultAgentEntry(cfg: *Config, agent_name: []const u8) !void {
+    if (agentExists(cfg, agent_name)) return;
+
+    // Extract API key from providers section (set during Step 2)
+    var api_key: ?[]const u8 = null;
+    if (cfg.providers.len > 0 and cfg.providers[0].api_key != null) {
+        api_key = try cfg.allocator.dupe(u8, cfg.providers[0].api_key.?);
+    }
+
+    const new_agent = config_types.NamedAgentConfig{
+        .name = try cfg.allocator.dupe(u8, agent_name),
+        .provider = try cfg.allocator.dupe(u8, cfg.default_provider),
+        .model = if (cfg.default_model) |m| try cfg.allocator.dupe(u8, m) else try cfg.allocator.dupe(u8, ""),
+        .api_key = api_key,
+        .workspace_dir = try cfg.allocator.dupe(u8, cfg.workspace_dir),
+    };
+
+    var agents_list = std.ArrayListUnmanaged(config_types.NamedAgentConfig).empty;
+    try agents_list.ensureTotalCapacity(cfg.allocator, cfg.agents.len + 1);
+    for (cfg.agents) |a| {
+        try agents_list.append(cfg.allocator, a);
+    }
+    try agents_list.append(cfg.allocator, new_agent);
+    cfg.agents = try agents_list.toOwnedSlice(cfg.allocator);
+}
+
+/// Create agent bindings for all channels currently configured in cfg.channels.
+/// Iterates slice-typed channel fields (telegram, discord, slack, etc.) and creates
+/// a binding per account. Also handles webhook (optional) and nostr (optional pointer).
+fn createBindingsForConfiguredChannels(cfg: *Config, agent_name: []const u8) !void {
+    var bindings_list = std.ArrayListUnmanaged(agent_routing.AgentBinding).empty;
+    try bindings_list.ensureTotalCapacity(cfg.allocator, cfg.agent_bindings.len + 8);
+    for (cfg.agent_bindings) |b| {
+        try bindings_list.append(cfg.allocator, b);
+    }
+
+    // Iterate all slice-typed channel fields that have account_id
+    inline for (std.meta.fields(config_types.ChannelsConfig)) |field| {
+        const FieldType = field.type;
+        const field_val = @field(cfg.channels, field.name);
+
+        // Handle slice-of-struct fields (telegram, discord, slack, etc.)
+        if (comptime isSliceOfAccountChannel(FieldType)) {
+            for (field_val) |account| {
+                try bindings_list.append(cfg.allocator, .{
+                    .agent_id = try cfg.allocator.dupe(u8, agent_name),
+                    .match = .{
+                        .channel = try cfg.allocator.dupe(u8, field.name),
+                        .account_id = try cfg.allocator.dupe(u8, account.account_id),
+                    },
+                });
+            }
+        }
+        // Handle webhook (?WebhookConfig — no account_id)
+        else if (comptime FieldType == ?config_types.WebhookConfig) {
+            if (field_val != null) {
+                try bindings_list.append(cfg.allocator, .{
+                    .agent_id = try cfg.allocator.dupe(u8, agent_name),
+                    .match = .{
+                        .channel = try cfg.allocator.dupe(u8, "webhook"),
+                    },
+                });
+            }
+        }
+        // Handle nostr (?*NostrConfig — no account_id)
+        else if (comptime FieldType == ?*config_types.NostrConfig) {
+            if (field_val != null) {
+                try bindings_list.append(cfg.allocator, .{
+                    .agent_id = try cfg.allocator.dupe(u8, agent_name),
+                    .match = .{
+                        .channel = try cfg.allocator.dupe(u8, "nostr"),
+                    },
+                });
+            }
+        }
+    }
+
+    const new_bindings = try bindings_list.toOwnedSlice(cfg.allocator);
+    // Only update if we actually added new bindings
+    if (new_bindings.len > cfg.agent_bindings.len) {
+        cfg.agent_bindings = new_bindings;
+    }
+}
+
+/// Returns true if T is a slice of a struct type that has an `account_id` field.
+fn isSliceOfAccountChannel(comptime T: type) bool {
+    const info = @typeInfo(T);
+    if (info != .pointer) return false;
+    if (info.pointer.size != .slice) return false;
+    const Child = info.pointer.child;
+    const child_info = @typeInfo(Child);
+    if (child_info != .@"struct") return false;
+    return @hasField(Child, "account_id");
 }
 
 pub fn isWizardInteractiveChannel(channel_id: channel_catalog.ChannelId) bool {
@@ -1737,6 +1850,10 @@ pub fn runWizard(allocator: std.mem.Allocator) !void {
         defer file.close();
         try file.writeAll(identity_content);
     }
+
+    // Register as default agent in agents.list with bindings for configured channels
+    try createDefaultAgentEntry(&cfg, agent_name);
+    try createBindingsForConfiguredChannels(&cfg, agent_name);
 
     // Save config
     try cfg.save();
@@ -3627,4 +3744,270 @@ test "parseModelIds respects data ordering" {
     try std.testing.expectEqualStrings("z-model", models[0]);
     try std.testing.expectEqualStrings("a-model", models[1]);
     try std.testing.expectEqualStrings("m-model", models[2]);
+}
+
+// ── Tests for default agent creation helpers ──────────────────────────────
+
+test "isSliceOfAccountChannel recognizes telegram slice" {
+    try std.testing.expect(isSliceOfAccountChannel([]const config_types.TelegramConfig));
+}
+
+test "isSliceOfAccountChannel recognizes discord slice" {
+    try std.testing.expect(isSliceOfAccountChannel([]const config_types.DiscordConfig));
+}
+
+test "isSliceOfAccountChannel rejects optional webhook" {
+    try std.testing.expect(!isSliceOfAccountChannel(?config_types.WebhookConfig));
+}
+
+test "isSliceOfAccountChannel rejects optional pointer nostr" {
+    try std.testing.expect(!isSliceOfAccountChannel(?*config_types.NostrConfig));
+}
+
+test "isSliceOfAccountChannel rejects bool" {
+    try std.testing.expect(!isSliceOfAccountChannel(bool));
+}
+
+test "isSliceOfAccountChannel rejects u8 slice" {
+    try std.testing.expect(!isSliceOfAccountChannel([]const u8));
+}
+
+test "agentExists returns false for empty agents list" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var cfg = Config{
+        .workspace_dir = "/tmp/test-workspace",
+        .config_path = "/tmp/test-config.json",
+        .allocator = arena.allocator(),
+    };
+    try std.testing.expect(!agentExists(&cfg, "nullclaw"));
+}
+
+test "agentExists returns true when agent exists" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var cfg = Config{
+        .workspace_dir = "/tmp/test-workspace",
+        .config_path = "/tmp/test-config.json",
+        .allocator = arena.allocator(),
+        .agents = &.{
+            .{ .name = "nullclaw", .provider = "openai", .model = "gpt-4" },
+        },
+    };
+    try std.testing.expect(agentExists(&cfg, "nullclaw"));
+    try std.testing.expect(!agentExists(&cfg, "other-agent"));
+}
+
+test "createDefaultAgentEntry creates agent with correct fields" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var cfg = Config{
+        .workspace_dir = "/tmp/test-workspace",
+        .config_path = "/tmp/test-config.json",
+        .allocator = arena.allocator(),
+        .default_provider = "anthropic",
+        .default_model = "claude-sonnet-4-20250514",
+    };
+
+    try createDefaultAgentEntry(&cfg, "nullclaw");
+
+    try std.testing.expect(cfg.agents.len == 1);
+    try std.testing.expectEqualStrings("nullclaw", cfg.agents[0].name);
+    try std.testing.expectEqualStrings("anthropic", cfg.agents[0].provider);
+    try std.testing.expectEqualStrings("claude-sonnet-4-20250514", cfg.agents[0].model);
+    try std.testing.expectEqualStrings("/tmp/test-workspace", cfg.agents[0].workspace_dir.?);
+    try std.testing.expect(cfg.agents[0].api_key == null);
+}
+
+test "createDefaultAgentEntry skips duplicate agent" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var cfg = Config{
+        .workspace_dir = "/tmp/test-workspace",
+        .config_path = "/tmp/test-config.json",
+        .allocator = arena.allocator(),
+        .agents = &.{
+            .{ .name = "nullclaw", .provider = "openai", .model = "gpt-4" },
+        },
+    };
+
+    try createDefaultAgentEntry(&cfg, "nullclaw");
+
+    // Should still be exactly one agent — no duplicate
+    try std.testing.expect(cfg.agents.len == 1);
+    try std.testing.expectEqualStrings("openai", cfg.agents[0].provider);
+}
+
+test "createDefaultAgentEntry extracts API key from providers" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var cfg = Config{
+        .workspace_dir = "/tmp/test-workspace",
+        .config_path = "/tmp/test-config.json",
+        .allocator = arena.allocator(),
+        .default_provider = "openai",
+        .providers = &.{
+            .{ .name = "openai", .api_key = "sk-test-key-123" },
+        },
+    };
+
+    try createDefaultAgentEntry(&cfg, "myagent");
+
+    try std.testing.expect(cfg.agents.len == 1);
+    try std.testing.expectEqualStrings("sk-test-key-123", cfg.agents[0].api_key.?);
+}
+
+test "createDefaultAgentEntry uses empty model when default_model is null" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var cfg = Config{
+        .workspace_dir = "/tmp/test-workspace",
+        .config_path = "/tmp/test-config.json",
+        .allocator = arena.allocator(),
+        .default_provider = "openai",
+        .default_model = null,
+    };
+
+    try createDefaultAgentEntry(&cfg, "test");
+
+    try std.testing.expect(cfg.agents.len == 1);
+    try std.testing.expectEqualStrings("", cfg.agents[0].model);
+}
+
+test "createDefaultAgentEntry preserves existing agents" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var cfg = Config{
+        .workspace_dir = "/tmp/test-workspace",
+        .config_path = "/tmp/test-config.json",
+        .allocator = arena.allocator(),
+        .default_provider = "anthropic",
+        .agents = &.{
+            .{ .name = "existing", .provider = "openai", .model = "gpt-4" },
+        },
+    };
+
+    try createDefaultAgentEntry(&cfg, "new-agent");
+
+    try std.testing.expect(cfg.agents.len == 2);
+    try std.testing.expectEqualStrings("existing", cfg.agents[0].name);
+    try std.testing.expectEqualStrings("new-agent", cfg.agents[1].name);
+}
+
+test "createBindingsForConfiguredChannels with no channels creates no bindings" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var cfg = Config{
+        .workspace_dir = "/tmp/test-workspace",
+        .config_path = "/tmp/test-config.json",
+        .allocator = arena.allocator(),
+    };
+
+    try createBindingsForConfiguredChannels(&cfg, "nullclaw");
+
+    // No channels configured, so no bindings should be added
+    try std.testing.expect(cfg.agent_bindings.len == 0);
+}
+
+test "createBindingsForConfiguredChannels creates binding for telegram" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var cfg = Config{
+        .workspace_dir = "/tmp/test-workspace",
+        .config_path = "/tmp/test-config.json",
+        .allocator = arena.allocator(),
+        .channels = .{
+            .telegram = &.{
+                .{ .bot_token = "123:ABC" },
+            },
+        },
+    };
+
+    try createBindingsForConfiguredChannels(&cfg, "mybot");
+
+    try std.testing.expect(cfg.agent_bindings.len == 1);
+    try std.testing.expectEqualStrings("mybot", cfg.agent_bindings[0].agent_id);
+    try std.testing.expectEqualStrings("telegram", cfg.agent_bindings[0].match.channel.?);
+    try std.testing.expectEqualStrings("default", cfg.agent_bindings[0].match.account_id.?);
+}
+
+test "createBindingsForConfiguredChannels creates binding for webhook" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var cfg = Config{
+        .workspace_dir = "/tmp/test-workspace",
+        .config_path = "/tmp/test-config.json",
+        .allocator = arena.allocator(),
+        .channels = .{
+            .webhook = .{ .port = 9090 },
+        },
+    };
+
+    try createBindingsForConfiguredChannels(&cfg, "mybot");
+
+    try std.testing.expect(cfg.agent_bindings.len == 1);
+    try std.testing.expectEqualStrings("mybot", cfg.agent_bindings[0].agent_id);
+    try std.testing.expectEqualStrings("webhook", cfg.agent_bindings[0].match.channel.?);
+    try std.testing.expect(cfg.agent_bindings[0].match.account_id == null);
+}
+
+test "createBindingsForConfiguredChannels handles multiple channels" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var cfg = Config{
+        .workspace_dir = "/tmp/test-workspace",
+        .config_path = "/tmp/test-config.json",
+        .allocator = arena.allocator(),
+        .channels = .{
+            .telegram = &.{
+                .{ .bot_token = "123:ABC" },
+                .{ .bot_token = "456:DEF", .account_id = "secondary" },
+            },
+            .webhook = .{ .port = 8080 },
+        },
+    };
+
+    try createBindingsForConfiguredChannels(&cfg, "agent-a");
+
+    // 2 telegram accounts + 1 webhook = 3 bindings
+    try std.testing.expect(cfg.agent_bindings.len == 3);
+
+    // Verify telegram bindings (order follows comptime field iteration, then slice order)
+    var tg_count: usize = 0;
+    var wh_count: usize = 0;
+    for (cfg.agent_bindings) |b| {
+        try std.testing.expectEqualStrings("agent-a", b.agent_id);
+        if (std.mem.eql(u8, b.match.channel.?, "telegram")) {
+            tg_count += 1;
+        } else if (std.mem.eql(u8, b.match.channel.?, "webhook")) {
+            wh_count += 1;
+        }
+    }
+    try std.testing.expect(tg_count == 2);
+    try std.testing.expect(wh_count == 1);
+}
+
+test "createBindingsForConfiguredChannels preserves existing bindings" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var cfg = Config{
+        .workspace_dir = "/tmp/test-workspace",
+        .config_path = "/tmp/test-config.json",
+        .allocator = arena.allocator(),
+        .agent_bindings = &.{
+            .{ .agent_id = "old-agent", .match = .{ .channel = "irc" } },
+        },
+        .channels = .{
+            .telegram = &.{
+                .{ .bot_token = "123:ABC" },
+            },
+        },
+    };
+
+    try createBindingsForConfiguredChannels(&cfg, "new-agent");
+
+    // 1 existing + 1 new = 2
+    try std.testing.expect(cfg.agent_bindings.len == 2);
+    try std.testing.expectEqualStrings("old-agent", cfg.agent_bindings[0].agent_id);
+    try std.testing.expectEqualStrings("new-agent", cfg.agent_bindings[1].agent_id);
 }
